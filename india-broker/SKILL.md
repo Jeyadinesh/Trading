@@ -1,22 +1,16 @@
 ---
 name: india-broker
 description: >-
-  Order Executor for Zerodha. Sends approved orders to Kite through
-  Zerodha's official Kite MCP server, paper trading by default (Zerodha has
-  no paper account, so paper is a simulated fill recorded on this computer
-  and never a Kite call), never without your yes. Shows each order as a
-  plain ticket (entry, stop-loss, target, max loss at the stop with charges)
-  plus the exact Kite place_order call and the exit-leg calls (SL-M + LIMIT
-  for MIS, a two-leg place_gtt_order for CNC), records your yes word for
-  word, then Claude's own Allow once / Deny card asks again. Builds the sell
-  ticket that closes a day trade by your flat-by time (before Zerodha's
-  MIS square-off: 15:12 for closing-auction F&O stocks, 15:25 for the rest), records fills, and logs each trade's max loss so
-  india-risk can hold the daily limit. Covers connecting the hosted Kite MCP
-  (https://mcp.kite.trade/mcp) to Claude Desktop or Claude Code, the Kite
-  login, and setting order tools to "Needs approval". Use when the user says
-  "place the order", "buy it", "execute", "send it to Zerodha", "close my
-  position", "square off", "get me out", "connect Kite", "connect Zerodha",
-  or after /india-risk passes.
+  Order Executor for Zerodha. Sends approved orders to Kite through Zerodha's official Kite MCP
+  server, paper trading by default (a simulated fill on this computer, never a Kite call), never
+  without your yes. Shows each order as a plain ticket with the exact Kite place_order call and its
+  exit legs (SL-M, or stop-only mode, for MIS; a two-leg GTT for CNC), records your yes word for
+  word, then Claude's Allow once card asks again. Reconciles live positions and orders to find
+  orphan stop legs, builds panic and flat-by sell tickets, replays paper orders on real candles, and
+  keeps a trade journal (win rate, R per setup). Covers connecting the hosted Kite MCP and setting
+  order tools to "Needs approval". Use when the user says "place the order", "buy it", "send it to
+  Zerodha", "close my position", "square off", "get me out", "reconcile", "panic", "my journal",
+  "connect Kite", or after /india-risk passes.
 argument-hint: "[order number]"
 ---
 

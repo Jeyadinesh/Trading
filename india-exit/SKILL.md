@@ -1,23 +1,17 @@
 ---
 name: india-exit
 description: >-
-  Exit Planner for NSE and BSE stocks. Sets your stop and your target before
-  you enter, so you know when to get out. Reads the entry from india-entry
-  (or a price you give), puts the stop at the opening-range midpoint by
-  default (or the range low, your price, a percent, or a multiple of the
-  ATR), rounds it down to the NSE tick, and sets the target at 2R (or 1R, or
-  your price). Refuses a stop at or above the entry, a target at or below it,
-  a stop too tight to survive the spread, or a stop below the lower circuit,
-  and says why. Flat by 15:00 IST for F&O (closing auction) stocks, before
-  Zerodha's 15:12 MIS square-off, and 15:10 for the rest (square-off 15:25).
-  With a broker MCP connected (Kite is the one this was built and tested
-  against) it takes the tick and today's circuit limits from the broker
-  (recommended), else the NSE tick table and sec_list.csv.
-  Writes trader-in/plan.json for the Time Machine, the Budget Manager, the
-  Risk Check and Price Alerts. Long side only. Use when the user says
-  "where's my stop", "set my stop and target", "plan the exit", "when do I
-  get out", "stop loss", "what's my R", "risk reward", or right after
-  /india-entry triggers, before /india-timemachine.
+  Exit Planner for NSE and BSE stocks. Sets your stop and target before you enter, so you know when
+  to get out. Reads the entry from india-entry (or a price you give), puts the stop at the
+  opening-range midpoint by default (or the range low, a price, a percent, or an ATR multiple),
+  rounded down to the NSE tick, and the target at 2R (or 1R, or a price). Refuses a stop at or above
+  the entry, one too tight for the spread, or one below the lower circuit, and says why. Optional
+  trade management: breakeven move, partial exit, near-stop warning and time stop. Counts slippage
+  and carries the max entry. Flat by 15:00 IST for F&O (closing auction) stocks, 15:10 for the rest.
+  Uses the broker's tick and circuit limits when a broker MCP such as Kite is connected. Writes
+  trader-in/plan.json. Long side only. Use when the user says "set my stop and target", "plan the
+  exit", "where's my stop", "stop loss", "what's my R", "breakeven", "risk reward", or after
+  /india-entry triggers.
 argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
 ---
 

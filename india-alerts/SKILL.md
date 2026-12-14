@@ -1,24 +1,16 @@
 ---
 name: india-alerts
 description: >-
-  Price Alerts for NSE and BSE. Rings when a price, a stop or the opening bell
-  hits. Turns the trade plan into three alerts in one go (the stop, the target
-  and "flat by" at your flat-by time: 15:00 for F&O (closing-auction) stocks,
-  15:10 for others), plus above / below /
-  stop / target levels, percent moves from the previous close, upper and lower
-  circuit alerts (NSE band or your broker's official limits), any time of day, the
-  09:00 pre-open, the 09:15 opening bell and a reminder 3 minutes before
-  Zerodha's MIS auto square-off (15:12 for CAS stocks, 15:25 for others), each
-  ringing once so you are not spammed. Knows NSE hours in IST including the
-  closing auction (CAS stocks trade to 15:15) and the new pre-open, the NSE holiday
-  list (live from NSE, 2026 built in, Muhurat trading noted), fetches free
-  delayed Yahoo quotes (.NS / .BO) or uses live prices Claude pulls from the
-  connected broker MCP (Kite is the one this was built and tested against),
-  and writes trader-in/prices.json for sizing and the risk
-  check. Use when the user says "alert me when", "tell me if RELIANCE hits",
-  "watch my stop", "watch my trade", "remind me to square off", "is the market
-  open", "is tomorrow a holiday", "when does NSE open", "get me a price", or
-  right after /india-exit writes a plan.
+  Price Alerts for NSE and BSE. Rings when a price, a stop or the opening bell hits. Turns the trade
+  plan into alerts in one go: the stop, the target, "flat by" (15:00 for F&O closing-auction stocks,
+  15:10 for others) and its management levels (breakeven, partial, near-stop, time stop). Also above
+  / below levels, percent moves, circuit limits, any time of day, the pre-open, the opening bell and
+  a reminder before Zerodha's MIS square-off (15:12 CAS, 15:25 others), each ringing once. Catches a
+  stop touched between checks from 1-minute bars. Knows NSE hours in IST and holidays, and holds
+  clock alerts for a year with no holiday list. Uses free Yahoo quotes or live prices from a broker
+  MCP such as Kite. Use when the user says "alert me when", "tell me if RELIANCE hits", "watch my
+  stop", "remind me to square off", "is the market open", "is tomorrow a holiday", "get me a price",
+  or right after /india-exit writes a plan.
 argument-hint: "[symbol] [price]"
 ---
 

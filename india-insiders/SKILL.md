@@ -1,21 +1,16 @@
 ---
 name: india-insiders
 description: >-
-  The Insider and Big-Investor Tracker for Indian stocks. India has no STOCK
-  Act for politicians, so this skill follows the two public records that do
-  exist: SEBI PIT (Prohibition of Insider Trading) disclosures, where
-  promoters, directors, KMP and their relatives report buying, selling or
-  pledging their own company's shares, and NSE bulk and block deals, where
-  "big bull" investors like Ashish Kacholia, Vijay Kedia, Mukul Agrawal,
-  Rekha Jhunjhunwala, Dolly Khanna, mutual funds and FIIs show up by name.
-  Alerts once per new filing or deal, turns each into clean rows (who,
-  category, buy/sell/pledge, shares, value in ₹, holding before and after,
-  mode, trade and disclosure dates, the delay), matches investor names
-  loosely, keeps a saved list of investors and flags trades in stocks you
-  hold. Use when the user says "what is Kacholia buying", "promoter buying",
-  "insider trades in RELIANCE", "bulk deals today", "block deals", "did any
-  big investor buy X", "track Vijay Kedia", "alert me when promoters sell",
-  or "run the insiders skill".
+  The Insider and Big-Investor Tracker for Indian stocks. Follows the two public records India has:
+  SEBI PIT (Prohibition of Insider Trading) disclosures, where promoters, directors, KMP and
+  relatives report buying, selling or pledging their own company's shares, and NSE bulk and block
+  deals, where investors like Ashish Kacholia, Vijay Kedia, Dolly Khanna, mutual funds and FIIs show
+  up by name. Alerts once per new filing or deal, turns each into clean rows (who, category, action,
+  shares, value in ₹, holding before and after, mode, dates, delay), summarizes net open-market
+  insider buying by category with a cluster-buying flag (gifts, pledges and ESOPs excluded), matches
+  investor names loosely and flags stocks you hold. Use when the user says "what is Kacholia
+  buying", "promoter buying", "insider trades in RELIANCE", "insider summary", "bulk deals today",
+  "block deals", "track Vijay Kedia", or "alert me when promoters sell".
 argument-hint: "[SYMBOL | investor name] [--from YYYY-MM-DD]"
 ---
 

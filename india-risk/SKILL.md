@@ -1,23 +1,16 @@
 ---
 name: india-risk
 description: >-
-  Risk Manager for NSE / BSE trades. Checks every order against your limits
-  and stops anything over them, before it can reach Zerodha. For a day trade:
-  a stop is required, the loss at the stop plus round-trip charges must fit
-  your max loss per trade in rupees (measured from the higher of the plan's
-  entry and a fresh price), reward:risk must meet your minimum, the day's
-  total risk must fit your daily loss limit, no more than your trades per
-  day, no new entries outside your IST entry window or on an NSE holiday,
-  and no MIS order at or after Zerodha's square-off for that stock (15:12
-  for closing-auction F&O stocks, 15:25 for the rest). India rules on top:
-  no entry at or near the upper circuit (your broker's limits for today when
-  given), no intraday on BE / BZ
-  trade-to-trade stocks, prices on the NSE tick, Zerodha Kite's place_order format, no
-  F&O or MIS margin. Getting out is never blocked by a day limit. Prints PASS
-  or BLOCK with the reason and records the verdicts so india-broker only
-  shows an order that passed. Use when the user says "check my order", "is
-  this safe", "risk check", "does this break my rules", "can I take this
-  trade", "how much have I risked today", or before /india-broker, always.
+  Risk Manager for NSE / BSE trades. Checks every order against your limits and stops anything over
+  them before it reaches Zerodha. A stop is required; the loss at the stop plus charges and slippage
+  must fit your max loss per trade; reward:risk must meet your minimum; the day's realized loss plus
+  open risk must fit your daily limit; trades per day, the IST entry window and NSE holidays; no MIS
+  order after Zerodha's square-off (15:12 CAS, 15:25 others). Breakers: losing streak, cooldown
+  after a loss, no re-entry in a loser. Gates: a live broker reconcile, results days, ASM / GSM /
+  F&O ban, and optionally the time machine's evidence. No entry near the upper circuit, no intraday
+  on BE / BZ. Exits are never blocked. Prints PASS or BLOCK with the reason. Use when the user says
+  "check my order", "is this safe", "risk check", "can I take this trade", "how much have I risked
+  today", or before /india-broker, always.
 argument-hint: "[path to orders.json]"
 ---
 

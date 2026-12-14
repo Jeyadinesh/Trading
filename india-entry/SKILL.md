@@ -1,22 +1,16 @@
 ---
 name: india-entry
 description: >-
-  Entry Timer for NSE and BSE stocks. Watches a setup bar by bar and tells you
-  the moment to get in. Reads free Yahoo 1-minute or 5-minute bars, builds the
-  opening range (09:15 to 09:30 IST by default) and calls the entry on the
-  first completed bar that CLOSES above the range high, or above a level you
-  give it (like a 20-day high from the scanner), with an optional volume
-  check. With a broker MCP connected (Kite is the one this was built and
-  tested against) it reads the exchange's own candles through the broker (the
-  recommended path for the trade itself) and falls back to
-  free Yahoo bars. Knows the 15:15 close of F&O (closing auction) stocks.
-  Says waiting and how far, triggered with the time and the price,
-  expired, or not open yet, knows NSE holidays, and writes
-  trader-in/entry.json for /india-exit. Long side only. It never places an
-  order. Use when the user says "tell me when to get in", "watch RELIANCE",
-  "has it broken out", "did it break the opening range", "entry signal",
-  "time my entry", "check my watchlist", or after /india-scanner and
-  /india-news, before /india-exit.
+  Entry Timer for NSE and BSE stocks. Watches a setup bar by bar and tells you the moment to get in.
+  Builds the opening range (09:15 to 09:30 IST by default) and calls the entry on the first
+  completed bar that CLOSES above the range high, or above a level you give it (like a 20-day high
+  from the scanner), with optional volume and VWAP checks. Grades the break (WEAK under 0.1 %
+  through), sets a max entry so you do not chase, and flags STALE when the price has run past it.
+  Reads broker candles when a broker MCP such as Kite is connected, else free Yahoo bars. Knows the
+  15:15 close of F&O (closing auction) stocks and NSE holidays, and writes trader-in/entry.json for
+  /india-exit. Long side only; never places an order. Use when the user says "tell me when to get
+  in", "watch RELIANCE", "has it broken out", "did it break the opening range", "entry signal",
+  "time my entry", "check my watchlist", or after /india-scanner, before /india-exit.
 argument-hint: "[SYMBOL] [--setup orb|level] [--interval 5m|1m]"
 ---
 

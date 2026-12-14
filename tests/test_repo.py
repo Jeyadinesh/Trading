@@ -181,3 +181,12 @@ class DriftGuard(unittest.TestCase):
             self.assertAlmostEqual(self.mods["check"].charges(*case)["total"], want, places=2, msg=str(case))
             self.assertAlmostEqual(self.mods["timemachine"].charges(*case)["total"], want, places=2, msg=str(case))
             self.assertAlmostEqual(self.mods["ticket"]._charges(*case), want, places=2, msg=str(case))
+
+
+class DescriptionLimit(unittest.TestCase):
+    def test_every_description_fits_the_1024_character_limit(self):
+        for s in SKILLS:
+            fm, _ = frontmatter(os.path.join(ROOT, s, "SKILL.md"))
+            m = re.search(r"^description:\s*(?:>-?\s*\n)?(.*?)(?=^[A-Za-z][\w-]*:|\Z)", fm, re.S | re.M)
+            desc = " ".join(m.group(1).split())
+            self.assertLessEqual(len(desc), 1024, "%s description is %d characters" % (s, len(desc)))
