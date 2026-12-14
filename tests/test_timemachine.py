@@ -766,3 +766,64 @@ class CasAndKite(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Enhancements(unittest.TestCase):
+    """Realistic fills, the session bootstrap interval, block draws and the breakeven move."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = machine(boots=40)
+
+    def test_realistic_fills_cost_more_than_the_plan(self):
+        m = self.doc["mc"]
+        self.assertEqual(m["slippage_bps"], 5)
+        self.assertLess(m["avg_R_real"], m["avg_R_net"])
+        # 5 bps in and out on ~1228 is ~1.23 a share = ~0.098R of the 12.50 risk
+        self.assertAlmostEqual(m["avg_R_net"] - m["avg_R_real"], 0.098, delta=0.01)
+        self.assertLessEqual(m["worst_R_real"], -1.0)
+        h = self.doc["history"]
+        self.assertLess(h["avg_R_real"], h["avg_R_net"])
+        self.assertTrue(all("R_real" in t for t in h["trades"]))
+        flat = machine(slip_bps=0)["mc"]
+        self.assertEqual(flat["p_target"], m["p_target"])         # the plan's own numbers are untouched
+
+    def test_gap_through_the_stop_fills_at_the_open(self):
+        # one slot, one bar that opens 3 % down: the stop at -1 % fills at -3 %
+        pool = [[(0.97, 0.98, 0.96, 0.97)] for _ in range(tm.SESSION_BARS)]
+        m = tm.simulate(pool, 100.0, 99.0, 102.0, 1, 3, replays=10, window=0, slip_bps=0, extras=False)
+        self.assertEqual((m["p_stop"], m["p_gap_stop"]), (1.0, 1.0))
+        self.assertLess(m["avg_R_real"], -2.9)
+
+    def test_the_interval_and_the_evidence_line(self):
+        ci = self.doc["mc"]["ci"]
+        self.assertEqual((ci["level"], ci["boots"]), (0.9, 40))
+        lo, hi = ci["avg_R_net"]
+        self.assertLess(lo, hi)
+        self.assertTrue(ci["p_target"][0] <= self.doc["mc"]["p_target"] <= ci["p_target"][1])
+        self.assertTrue(self.doc["evidence"].startswith("Inconclusive at 90 %"))
+        self.assertIn("Wilson, 90 %", self.doc["evidence"])
+        self.assertIn(self.doc["evidence"], "\n".join(tm.report(self.doc)))
+        self.assertNotIn("ci", machine()["mc"])                   # boots=0 (the function's default): no interval
+
+    def test_wilson(self):
+        self.assertEqual(tm.wilson(0, 0), None)
+        lo, hi = tm.wilson(14, 27)
+        self.assertTrue(0.36 < lo < 0.37 and 0.66 < hi < 0.67)
+        self.assertEqual(tm.wilson(5, 5)[1], 1.0)
+
+    def test_block_draws(self):
+        b = machine(block=6)["mc"]
+        self.assertEqual(b["block"], 6)
+        self.assertNotEqual(b["p_target"], self.doc["mc"]["p_target"])
+        self.assertIn("runs of 6", "\n".join(tm.report(machine(block=6))))
+        with self.assertRaises(tm.TMError):
+            machine(block=40)
+
+    def test_breakeven_from_the_plan(self):
+        doc = machine(plan(manage={"breakeven_at_r": 0.5, "breakeven_price": 1234.0}))
+        mg = doc["mc"]["managed"]
+        self.assertEqual((mg["breakeven_trigger"], mg["breakeven_stop"]), (1234.0, 1227.8))
+        self.assertGreater(mg["p_scratch"], 0)
+        self.assertIn("Managed: moving the stop to 1227.80 once 1234.00 trades", "\n".join(tm.report(doc)))
+        self.assertNotIn("managed", self.doc["mc"])

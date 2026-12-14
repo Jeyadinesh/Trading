@@ -323,7 +323,10 @@ RULES_STRICT = {"session_close": "15:15", "square_off": "15:12", "flat_by_defaul
 RELIANCE_HIT = dict({"symbol": "RELIANCE", "exchange": "NSE", "setups": ["orb"], "price": 1227.8, "at": "9:50 AM",
                      "bar_start": "09:45", "bar_index": 6, "or_high": 1223.4, "or_low": 1207.3, "pct_over": 0.36,
                      "band": None, "prev_close": 1211.2, "upper_circuit": None, "lower_circuit": None,
-                     "near_upper_circuit": False, "series": "EQ", "cas": None, "source": "yahoo"}, **RULES_STRICT)
+                     "near_upper_circuit": False, "series": "EQ", "cas": None, "source": "yahoo",
+                     # break quality (enhancement): range width, close in its bar, gap, the score, the watch level
+                     "or_width_pct": 1.33, "close_in_bar": 0.97, "gap_pct": 0.08, "quality": 1.33, "weak": False,
+                     "setup": "orb", "level": 1223.4}, **RULES_STRICT)
 RELIANCE_HIT_CAS = dict(RELIANCE_HIT, cas=True)   # with the F&O list: a CAS stock, same strict times
 
 
@@ -527,7 +530,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(json.loads(text)["hits"], [RELIANCE_HIT_CAS])
         code, text, _ = run(["orb", "--offline", SHARED, "--now", "2026-10-19 10:15", "--no-write", "--symbols",
                              "TCS", "--broker-bars", KITE_OPEN, "--broker-bars", KITE_CLOSE, "--cas", "yes"])
-        self.assertIn("9:50 AM  RELIANCE       ₹1,227.70  range 1,207.10 to 1,223.60  +0.34% over  (broker candles)",
+        self.assertIn("9:50 AM  RELIANCE       ₹1,227.70  range 1,207.10 to 1,223.60  +0.34% over  range 1.37%  q 1.30  (broker candles)",
                       text)
         self.assertIn("1 from broker candles", text)
 
@@ -624,3 +627,34 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Quality(unittest.TestCase):
+    """--rank quality on the NIFTY 50 wall, and daily hits that india-entry can watch as a level."""
+
+    def test_rank_by_quality(self):
+        d, _ = scan.load_offline(WALL)
+        cut = DT(2026, 10, 19, 10, 15)
+        by_time, _, _ = scan.scan_orb(d, sorted(d), MON, cut, 15)
+        by_q, _, _ = scan.scan_orb(d, sorted(d), MON, cut, 15, rank="quality")
+        self.assertEqual(sorted(h["symbol"] for h in by_time), sorted(h["symbol"] for h in by_q))
+        qs = [h["quality"] for h in by_q]
+        self.assertEqual(qs, sorted(qs, reverse=True))
+        self.assertEqual(by_q[0]["symbol"], "HCLTECH")
+        titan = [h for h in by_q if h["symbol"] == "TITAN"][0]
+        self.assertTrue(titan["weak"])                              # closed under 0.1 % through its range high
+        self.assertLess(titan["pct_over"], scan.WEAK_BREAK_PCT)
+
+    def test_quality_penalties(self):
+        base = {"pct_over": 0.5, "close_in_bar": 0.8, "or_width_pct": 1.0}
+        self.assertEqual(scan.orb_quality(base, 0.5), (1.3, False))
+        self.assertEqual(scan.orb_quality(dict(base, or_width_pct=4.0), 0.5)[0], 0.8)   # 2 % too wide: -0.5
+        self.assertEqual(scan.orb_quality(base, -6.0)[0], 0.3)                          # 4 % beyond a 2 % gap: -1
+        self.assertEqual(scan.orb_quality(dict(base, pct_over=0.05), None)[1], True)
+
+    def test_daily_hits_carry_setup_and_level(self):
+        closes = [100.0] * 25 + [101.0, 102.0, 101.0, 100.5, 104.0]      # a close above the 20-day high of 102
+        tags, nums = scan.find_setups(closes)
+        self.assertIn("breakout_20d", tags)
+        self.assertEqual(nums["high20"], 102.0)
+        self.assertEqual(nums["high5"], 104.0)

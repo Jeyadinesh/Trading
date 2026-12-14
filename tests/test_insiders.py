@@ -286,3 +286,41 @@ class NewSinceLastCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Summary(unittest.TestCase):
+    @staticmethod
+    def row(who, cat, action, mode, shares, value, day, late=False):
+        return {"who": who, "category": cat, "action": action, "mode": mode, "shares": shares,
+                "value_inr": value, "trade_to": day, "disclosed": day, "security": "Equity Shares", "late": late}
+
+    def test_net_by_category_and_cluster(self):
+        mod = load("india-insiders", "insiders")
+        rows = [self.row("A Shah", "Promoter Group", "buy", "market", 1000, 2.5e6, "2026-09-01"),
+                self.row("B Rao", "Director", "buy", "market", 200, 5e5, "2026-09-03"),
+                self.row("C Iyer", "Key Managerial Personnel", "buy", "market", 100, 2.4e5, "2026-09-10", True),
+                self.row("C Iyer", "Key Managerial Personnel", "sell", "market", 40, 1e5, "2026-09-20"),
+                self.row("D Jain", "Promoter", "buy", "gift", 50000, None, "2026-09-05"),
+                self.row("E Das", "Employees/Designated Employees", "buy", "ESOP", 300, None, "2026-09-06"),
+                self.row("F Old", "Director", "buy", "market", 999, 9e6, "2026-01-01")]          # outside
+        sm = mod.summarize_pit(rows, "2026-07-01", "2026-09-30")
+        self.assertEqual(sm["by_category"]["promoter"]["net_inr"], 2.5e6)
+        self.assertEqual(sm["by_category"]["kmp"]["net_shares"], 60)
+        self.assertEqual((sm["market_buyers"], sm["market_sellers"]), (3, 1))
+        self.assertTrue(sm["cluster_buying"])
+        self.assertFalse(sm["cluster_selling"])
+        self.assertEqual(sm["excluded"], {"gift": 1, "ESOP": 1})
+        self.assertEqual(sm["late_filings"], 1)
+        text = mod.render_summary("XYZ", sm)
+        self.assertIn("CLUSTER BUYING", text)
+        self.assertIn("Not netted (no market price paid): 1 ESOP, 1 gift.", text)
+        self.assertFalse(mod.summarize_pit(rows, "2026-07-01", "2026-09-30", cluster_min=4)["cluster_buying"])
+
+    def test_cli_on_the_saved_filings(self):
+        code, out, _ = run(["summary", "RELIANCE", "--offline", PIT, "--to", "2026-02-28", "--days", "2000"])
+        self.assertEqual(code, 0)
+        self.assertIn("relative  net -₹17,31,25,000", out)
+        self.assertIn("Not netted (no market price paid): 1 gift, 3 off-market, 2 other, 2 pledge.", out)
+        code, out, _ = run(["summary", "RELIANCE", "--offline", PIT, "--to", "2026-10-23", "--days", "30"])
+        self.assertEqual(code, 1)
+        self.assertIn("none on the market", out)

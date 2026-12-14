@@ -585,6 +585,7 @@ class Cli(unittest.TestCase):
             rules = json.load(fh)["rules"]
         self.assertEqual(rules[0], {"id": "time-1510", "type": "time", "at": "15:10", "label": "flat by",
                                     "symbol": "RELIANCE", "exchange": "NSE"})
+        self.assertRegex(rules[1].pop("added_at"), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")   # path checks
         self.assertEqual(rules[1], {"id": "reliance-target-1240.3", "symbol": "RELIANCE", "exchange": "NSE",
                                     "type": "target", "price": 1240.3, "date": "2026-10-19"})
         self.assertEqual(rules[2], {"id": "mis-squareoff", "type": "time", "at": "15:09",      # strict: no symbol
@@ -804,3 +805,102 @@ class Kite(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PathAwareAndManagement(unittest.TestCase):
+    """Enhancements: path-aware stop/target checks, management alerts from the plan, the calendar fail-safe
+    and the corrected pre-open / opening-bell wording."""
+
+    def candles(self):
+        # 5-minute Kite-shaped candles: the 11:55 bar dips to 1214.10 through the 1215.30 stop, then recovers
+        rows = [("11:45", 1221.0, 1222.0, 1219.5, 1220.5), ("11:50", 1220.5, 1221.0, 1218.0, 1218.4),
+                ("11:55", 1218.4, 1219.0, 1214.1, 1217.9), ("12:00", 1217.9, 1221.2, 1217.5, 1220.8)]
+        return [{"date": "2026-10-19T%s:00+05:30" % t, "open": o, "high": h, "low": l, "close": c, "volume": 1000}
+                for t, o, h, l, c in rows]
+
+    def test_parse_bars_reads_kite_and_yahoo_shapes(self):
+        bars = alerts.parse_bars(self.candles())
+        self.assertEqual(len(bars), 4)
+        self.assertEqual(bars[2]["l"], 1214.1)
+        self.assertEqual(alerts.parse_bars({"data": {"candles": [["2026-10-19T11:55:00+0530", 1, 2, 0.5, 1.5, 9]]}})
+                         [0]["l"], 0.5)
+        y = {"chart": {"result": [{"timestamp": [1760851500], "indicators": {"quote": [
+            {"open": [1.0], "high": [2.0], "low": [0.9], "close": [1.5]}]}}]}}
+        self.assertEqual(alerts.parse_bars(y)[0]["h"], 2.0)
+        self.assertIsNone(alerts.parse_bars({"nope": 1}))
+
+    def test_a_stop_touched_between_checks_rings(self):
+        bars = alerts.parse_bars(self.candles())
+        ext = alerts.path_extremes(bars, ist("2026-10-19 11:50"), ist("2026-10-19 12:05"))
+        self.assertEqual((ext["low"], ext["low_at"]), (1214.1, "11:55"))
+        rules = [{"id": "reliance-plan-stop", "symbol": "RELIANCE", "exchange": "NSE", "type": "stop",
+                  "price": 1215.3, "added_at": "2026-10-19T04:00:00Z"}]
+        q = {"RELIANCE": {"price": 1220.8, "source": "broker", "exchange": "NSE"}}
+        now = ist("2026-10-19 12:05")
+        st = alerts.market_status(now, cal())
+        self.assertEqual(alerts.evaluate(rules, q, st, {}, now)[0], [])          # the last price alone misses it
+        q["RELIANCE"].update({"path_low": 1214.1, "path_low_at": "11:55", "path_high": 1221.2,
+                              "path_since": "2026-10-19T06:20:00Z", "path_source": "bars"})
+        rings = alerts.evaluate(rules, q, st, {}, now)[0]
+        self.assertEqual([r["id"] for r in rings], ["reliance-plan-stop"])
+        self.assertTrue(rings[0]["touch"])
+        self.assertIn("traded ₹1,214.10 at 11:55 IST between checks", rings[0]["message"])
+        rules[0]["added_at"] = "2026-10-19T06:30:00Z"                            # added after the last check
+        self.assertEqual(alerts.evaluate(rules, q, st, {}, now)[0], [])
+
+    def test_check_with_bars_file_uses_the_path_only_after_a_first_check(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        rules, state = os.path.join(d, "alerts.json"), os.path.join(d, "state.json")
+        bars = os.path.join(d, "RELIANCE-5minute.json")
+        with open(bars, "w") as fh:
+            json.dump(self.candles(), fh)
+        with open(rules, "w") as fh:
+            json.dump({"rules": [{"id": "rs", "symbol": "RELIANCE", "type": "stop", "price": 1215.3,
+                                  "added_at": "2026-10-19T04:00:00Z"}]}, fh)
+        base = ["check", "--rules", rules, "--state", state, "--prices-out", os.path.join(d, "p.json"),
+                "--offline", QDIR, "--holidays", os.path.join(d, "h.json"), "--price", "RELIANCE=1220.8",
+                "--bars", "RELIANCE=" + bars, "--config", os.path.join(d, "none.json")]
+        code, text, _ = run(base + ["--now", "2026-10-19 11:50"])                # first check: last price only
+        self.assertEqual(code, 1)
+        code, text, _ = run(base + ["--now", "2026-10-19 12:05"])
+        self.assertEqual(code, 0)
+        self.assertIn("ALERT RELIANCE traded ₹1,214.10 at 11:55 IST between checks", text)
+
+    def test_management_rules_from_the_plan(self):
+        with open(PLAN) as fh:
+            plan = json.load(fh)
+        plan["manage"] = {"near_stop_r": 0.3, "near_stop_price": 1219.0, "breakeven_at_r": 1,
+                          "breakeven_price": 1240.3, "time_stop": {"at": "11:30", "min_r": 0.5, "price": 1234.0}}
+        rules = alerts.rules_from_plan(plan, cas=True)
+        self.assertEqual([r["id"] for r in rules],
+                         ["reliance-plan-stop", "reliance-plan-target", "reliance-plan-near-stop",
+                          "reliance-plan-breakeven", "reliance-plan-time-stop", "reliance-flat-by"])
+        self.assertEqual(rules[-1]["label"], "flat by")                           # plan_warnings reads the last
+        self.assertIn("moves the stop up to the entry", rules[3]["note"])
+        for r in rules:
+            alerts.validate(r)
+
+    def test_clock_alerts_hold_on_a_year_without_a_holiday_list(self):
+        rules = [{"id": "bell", "type": "opening_bell"}, {"id": "t", "type": "time", "at": "10:00"}]
+        now = ist("2027-01-26 10:05")                                             # Republic Day 2027, unknown
+        st = alerts.market_status(now, cal())
+        self.assertFalse(st["calendar_known"])
+        rings, state = alerts.evaluate(rules, {}, st, {}, now)
+        self.assertEqual([r["id"] for r in rings], ["calendar-unverified"])
+        self.assertIn("no NSE holiday list for 2027", rings[0]["message"])
+        self.assertEqual(alerts.evaluate(rules, {}, st, state, now)[0], [])      # once a day
+        st["allow_unverified"] = True
+        self.assertEqual(sorted(r["id"] for r in alerts.evaluate(rules, {}, st, {}, now)[0]), ["bell", "t"])
+
+    def test_pre_open_and_bell_wording_follow_the_date(self):
+        rules = [{"id": "pre", "type": "pre_open"}, {"id": "bell", "type": "opening_bell"}]
+        now = ist("2026-10-19 09:02")
+        msg = alerts.evaluate(rules, {}, alerts.market_status(now, cal()), {}, now)[0][0]["message"]
+        self.assertIn("orders 09:00-09:10, market orders only to 09:05, matching 09:10-09:12", msg)
+        now = ist("2026-09-04 09:02")
+        msg = alerts.evaluate(rules, {}, alerts.market_status(now, cal()), {}, now)[0][0]["message"]
+        self.assertIn("orders 09:00-09:07, matching to 09:08", msg)
+        now = ist("2026-10-19 09:20")
+        msg = alerts.evaluate(rules[1:], {}, alerts.market_status(now, cal()), {}, now)[0][0]["message"]
+        self.assertIn("15:15 for closing-auction F&O stocks", msg)

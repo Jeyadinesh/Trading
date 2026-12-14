@@ -118,6 +118,18 @@ If `trader-in/config.json` does not exist, copy `config.example.json` into
 - **cas_symbols_extra** / **non_cas_symbols**: symbols to treat as closing-auction stocks or not, on top of NSE's F&O list.
 - **product**: "MIS" (intraday, the default) or "CNC" (delivery). **exchange**: "NSE" (default) or "BSE".
 - **blocked**: symbols they never want to trade.
+- The breakers and gates india-risk enforces (see its SKILL.md): **daily_loss_mode** ("realized":
+  real losses plus open risk, so a winner frees room), **max_consecutive_losses** (2),
+  **cooldown_after_loss_min** (15), **no_reentry_after_stop** (true), **require_reconcile_live** (true),
+  **block_on_results_day** (true), **require_evidence** / **min_evidence_r** (false / 0.0) and
+  **allow_unverified_calendar** (false: no entries on a date with no NSE holiday list).
+- **slippage_bps** (0): basis points of slippage on the entry and on the stop fill, counted in the max
+  loss. 5 is a fair start for liquid NSE stocks; more for thin ones.
+- **max_chase_r** (0.1): with `--limit max`, the LIMIT price is the plan's `max_entry` (from
+  india-entry), else the entry plus this share of the risk, on the tick.
+- **negative_evidence_risk_pct** (50): when the time machine's net R (the lower end of its 90 %
+  interval when it has one) is below zero for this exact plan, the max loss is cut to this percent.
+- **exit_mode** ("stop-only"): see india-broker.
 - **allow_margin** stays false: MIS gives up to 5x leverage at Zerodha; this pack sizes on cash only.
 - Keep **paper** true. Zerodha has no paper account, so paper means india-broker records a
   simulated fill on this computer and never calls any broker.
@@ -163,6 +175,17 @@ plan is for another day, the entry sits at the upper circuit, the symbol is bloc
 stock is series BE / BZ (trade-to-trade, no intraday) with product MIS. Say
 the reason to the user in one line.
 
+### What the day and the evidence do to the size
+
+- **day left**: from `--state` (default `trader-in/state/broker.json`), the daily allowance still free
+  (`max_daily_loss_inr` minus what today has used, per `daily_loss_mode`) becomes a fifth limit when it is
+  under the max loss. Nothing left, or `max_consecutive_losses` losing trades in a row: no order.
+- **evidence**: from `--evidence` (default `trader-in/timemachine.json`), a negative net R for this plan
+  cuts the max loss to `negative_evidence_risk_pct`; a run for another plan is ignored, and says so.
+- **slippage**: `slippage_bps` is in the max loss line ("slippage allowance").
+- `--limit max` writes a LIMIT at the chase cap (above); a chase that drops reward:risk under
+  `min_reward_risk` is refused, not sized.
+
 ## Step 3: show the user
 
 Show the four limits, which one decided the size, the shares, the rupees,
@@ -204,8 +227,9 @@ writes (shortened):
 ```
 
 RELIANCE has F&O contracts, so it is a closing-auction stock: continuous trading ends at 15:15 and Zerodha
-squares off its MIS at 15:12. The plan's 15:10 flat-by is before that, so it stays (with "auto" it would be
-15:00). With `--broker-ltp` the 2026-10-23 Kite last price 1190.00 (broker, live) is below the plan's entry, so
+squares off its MIS at 15:12. This plan was made with an explicit `--flat-by 15:10`, which is before that, so
+it stays; india-exit's own RELIANCE example uses "auto", which is 15:00 for a CAS stock. Both are safe; the
+15:00 default leaves more room before the 15:12 square-off. With `--broker-ltp` the 2026-10-23 Kite last price 1190.00 (broker, live) is below the plan's entry, so
 the size does not change; a broker instrument file from 2026-10-23 is not used for a 2026-10-19 plan.
 
 The top-level fields are exactly Zerodha Kite's `place_order` arguments (the

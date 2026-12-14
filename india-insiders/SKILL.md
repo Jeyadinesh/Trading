@@ -93,6 +93,16 @@ python3 "${CLAUDE_SKILL_DIR}/insiders.py" pit HDFCBANK --action sell --json
 `--category` takes promoter, director, kmp, relative, employee or other.
 `--action` buy, sell or pledge. `--who` matches the insider's name.
 
+### Summary: who is buying on the market
+
+`insiders.py summary RELIANCE --days 90` nets the window's PIT filings by category (promoter, director,
+KMP, relative, employee, other): bought and sold in rupees and shares, and how many different people.
+Only **market** trades in equity shares are netted; gifts, pledges, ESOP allotments, off-market and
+inter-se transfers are counted aside ("Not netted"), because nobody paid the market price for them.
+**CLUSTER BUYING** = `--cluster` (3) or more different insiders bought on the market in the window: one
+insider's trade can be about their own money; several at once is worth reading. Late filings are counted.
+`--to YYYY-MM-DD` ends the window on a past day; `--offline FILE` reads a saved corporates-pit JSON.
+
 ## Step 2: bulk and block deals, and big investors
 
 ```bash

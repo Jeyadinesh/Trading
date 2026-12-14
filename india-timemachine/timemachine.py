@@ -104,6 +104,9 @@ MIN_SESSIONS = 20
 MAX_FILL = 3         # empty bars a session may have and still count as full (filled flat)
 SAMPLE_PATHS = 160
 BAND_PATHS = 2000
+DEFAULT_SLIP_BPS = 5       # the realistic-fills line: 5 bps against you on each fill
+DEFAULT_BOOTS = 100        # session-bootstrap rounds for the 90 % interval (the CLI default)
+BOOT_REPLAYS = 300         # replays inside each bootstrap round
 BAND_Q = (0.05, 0.25, 0.5, 0.75, 0.95)
 HIST_BINS = 24
 COIN_FLIP = 0.05     # verdict thresholds, see the docstring
@@ -632,36 +635,68 @@ def net_R(R, entry, exit_price, risk, qty, product, exchange):
 
 
 def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2,
-             qty=1, product="MIS", exchange="NSE", nbars=SESSION_BARS):
+             qty=1, product="MIS", exchange="NSE", nbars=SESSION_BARS, slip_bps=DEFAULT_SLIP_BPS, block=1,
+             breakeven=None, extras=True):
     """Monte Carlo replays of bars k+1..last for a buy. Same draws and order as the original.
-    nbars = the plan day's session length (72 for a CAS day): slots are kept in 1..nbars-1."""
+    nbars = the plan day's session length (72 for a CAS day): slots are kept in 1..nbars-1.
+    Alongside the plan's own numbers (fills exactly at the stop and the target) it keeps:
+      realistic fills: a bar that OPENS below the stop fills at its open (a gap through the stop), and every
+        fill pays slip_bps against you, in and out -> avg_R_real;
+      block > 1: bars are drawn in runs of `block` consecutive bars from ONE past session (keeps the
+        momentum and mean reversion inside a session that single-bar draws break up); 1 = single bars;
+      breakeven = (trigger, new_stop): once a bar's high reaches trigger the stop moves up to new_stop
+        (india-exit's plan["manage"]) -> avg_R_managed. extras=False skips the chart bands (for the bootstrap)."""
     risk = entry - stop
     r_target = round((target - entry) / risk, 4)
+    sf = slip_bps / 1e4
 
     def slot(rng, i):
         return i if window == 0 else min(nbars - 1, max(1, i + rng.randint(-window, window)))
 
     rng = random.Random(seed)
     choice = rng.choice
-    outcomes, closes, paths = [], [], []
+    outcomes, closes, paths, real_exit, managed = [], [], [], [], []
     for n in range(replays):
         p = entry
         outcome = None
         keep = n < SAMPLE_PATHS
         path = [entry]
+        rx = None
+        mo, mstop = None, stop
+        run_left, j0, off = 0, 0, 0
         for i in range(k + 1, last + 1):
-            o, h, l, c = choice(pool[slot(rng, i)])
-            hi, lo, cl = p * h, p * l, p * c
+            if block <= 1:
+                o, h, l, c = choice(pool[slot(rng, i)])
+            else:
+                if run_left <= 0:
+                    s0 = slot(rng, i)
+                    off, j0, run_left = s0 - i, rng.randrange(len(pool[s0])), block
+                col = pool[min(nbars - 1, max(1, i + off))]
+                o, h, l, c = col[min(j0, len(col) - 1)]
+                run_left -= 1
+            hi, lo, cl, op = p * h, p * l, p * c, p * o
             if outcome is None:
                 if lo <= stop:
                     outcome = "stop"        # both inside one bar: count the loss (conservative)
+                    rx = min(op, stop)      # a gap through the stop fills at the open
                 elif hi >= target:
                     outcome = "target"
+                    rx = target
+            if breakeven and mo is None:
+                if lo <= mstop:
+                    mo = (min(op, mstop), "stop")
+                elif hi >= target:
+                    mo = (target, "target")
+                elif hi >= breakeven[0]:
+                    mstop = max(mstop, breakeven[1])
             p = cl
             if keep:
                 path.append(round(p, 2))
         outcomes.append(outcome or "close")
         closes.append(p)
+        real_exit.append(p if rx is None else rx)
+        if breakeven:
+            managed.append(p if mo is None else mo[0])
         if keep:
             paths.append(path)
     cnt = {x: outcomes.count(x) for x in ("target", "stop", "close")}
@@ -670,6 +705,23 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
           for o, p in zip(outcomes, closes)]
     exits = [target if o == "target" else stop if o == "stop" else p for o, p in zip(outcomes, closes)]
     Rn = [net_R(R, entry, x, risk, qty, product, exchange) for R, x in zip(Rs, exits)]
+    e_real = entry * (1 + sf)
+    Rr = [net_R((x * (1 - sf) - e_real) / risk, e_real, x * (1 - sf), risk, qty, product, exchange)
+          for x in real_exit]
+    gaps = sum(1 for o, x in zip(outcomes, real_exit) if o == "stop" and x < stop)
+    core = {"replays": replays, "seed": seed, "window": window, "block": block, "bars_left": last - k,
+            "p_target": round(cnt["target"] / replays, 4), "p_stop": round(cnt["stop"] / replays, 4),
+            "avg_R_net": round(statistics.mean(Rn), 3),
+            "slippage_bps": slip_bps, "avg_R_real": round(statistics.mean(Rr), 3),
+            "p_gap_stop": round(gaps / replays, 4),
+            "worst_R_real": round(min(Rr), 2)}
+    if breakeven:
+        Rm = [net_R((x - entry) / risk, entry, x, risk, qty, product, exchange) for x in managed]
+        core["managed"] = {"breakeven_trigger": breakeven[0], "breakeven_stop": breakeven[1],
+                           "avg_R_net": round(statistics.mean(Rm), 3),
+                           "p_scratch": round(sum(1 for x in managed if abs(x - breakeven[1]) < 1e-9) / replays, 4)}
+    if not extras:
+        return core
     srt = sorted(closes)
     # percentile bands per bar for the fan chart: a second run of 2,000 paths, same seed
     rng = random.Random(seed)
@@ -694,16 +746,72 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
         b = int((c - lo_) / W) if W > 0 else 0
         if 0 <= b < HIST_BINS:
             bins[b] += 1
-    return {
-        "replays": replays, "seed": seed, "window": window, "bars_left": last - k,
-        "p_target": round(cnt["target"] / replays, 4), "p_stop": round(cnt["stop"] / replays, 4),
+    return dict(core, **{
         "p_neither": round(cnt["close"] / replays, 4), "p_green": round(green / replays, 4),
         "median_close": round(pct(srt, 0.5), 2), "p5_close": round(pct(srt, 0.05), 2),
         "p95_close": round(pct(srt, 0.95), 2), "avg_R": round(statistics.mean(Rs), 3),
         "avg_R_net": round(statistics.mean(Rn), 3),
         "r_at_target": r_target, "band_paths": BAND_PATHS, "bands": bands, "sample_paths": paths,
         "hist": {"lo": round(lo_, 2), "hi": round(hi_, 2), "bins": bins},
-    }
+    })
+
+
+def wilson(k, n, z=1.645):
+    """The Wilson score interval for k successes in n (90 % by default): honest at small n, never outside 0..1."""
+    if not n:
+        return None
+    ph = k / float(n)
+    den = 1 + z * z / n
+    mid = (ph + z * z / (2 * n)) / den
+    half = z * math.sqrt(ph * (1 - ph) / n + z * z / (4 * n * n)) / den
+    return [round(max(0.0, mid - half), 4), round(min(1.0, mid + half), 4)]
+
+
+def confidence(sessions, entry, stop, target, k, last, boots=DEFAULT_BOOTS, replays=BOOT_REPLAYS, seed=19,
+               window=2, qty=1, product="MIS", exchange="NSE", nbars=SESSION_BARS, level=0.90):
+    """How much the answer depends on WHICH past sessions happened to be in the pool: resample the sessions
+    with replacement `boots` times, rebuild the pool, rerun a shorter Monte Carlo on each, and take the
+    middle `level` of p_target and avg_R_net. 10,000 replays of 60 sessions measure those 60 sessions very
+    precisely; this measures the 60 sessions themselves."""
+    if boots <= 0 or len(sessions) < 2:
+        return None
+    rng = random.Random(seed * 7919 + 1)
+    pt, rn = [], []
+    for b in range(boots):
+        pick = [sessions[rng.randrange(len(sessions))] for _ in sessions]
+        m = simulate(build_pool(pick), entry, stop, target, k, last, replays, seed + b + 1, window, qty, product,
+                     exchange, nbars, 0, 1, None, extras=False)
+        pt.append(m["p_target"])
+        rn.append(m["avg_R_net"])
+    pt.sort()
+    rn.sort()
+    a = (1 - level) / 2
+    return {"level": level, "boots": boots, "replays_each": replays,
+            "p_target": [round(pct(pt, a), 4), round(pct(pt, 1 - a), 4)],
+            "avg_R_net": [round(pct(rn, a), 3), round(pct(rn, 1 - a), 3)]}
+
+
+def evidence_line(mc, history):
+    """One plain line on how sure the numbers are, from the bootstrap and the history's Wilson interval."""
+    ci = mc.get("ci") or {}
+    r = ci.get("avg_R_net")
+    if not r:
+        return None
+    lv = "%d %%" % round(100 * ci.get("level", 0.9))
+    if r[0] > 0:
+        head = "Positive at %s" % lv
+    elif r[1] < 0:
+        head = "Negative at %s" % lv
+    else:
+        head = "Inconclusive at %s" % lv
+    line = ("%s: resampling the %d past sessions %d times puts the average R net of charges between %+.3f and "
+            "%+.3f, and target first between %s and %s." % (head, mc.get("pool_sessions", 0), ci["boots"], r[0],
+                                                             r[1], pc(ci["p_target"][0]), pc(ci["p_target"][1])))
+    w = (history or {}).get("wilson_target")
+    if w:
+        line += (" The history fired %d times; its target rate is %s to %s (Wilson, 90 %%)."
+                 % (history["triggered"], pc(w[0]), pc(w[1])))
+    return line
 
 
 # ---------------------------------------------------------------- stop rules and the history replay
@@ -724,7 +832,7 @@ def rule_stop(rule, oh, ol, entry):
     return round_to_tick(entry * (1 - rule["stop_pct"] / 100.0), "down")
 
 
-def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE"):
+def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE", slip_bps=0):
     """The plan's rule on every past full session: entry = the first bar after the
     opening range to close above it (up to the --until bar), then stop first, then
     target, bar by bar, else the close at --until. qty_rule(entry, risk) -> shares,
@@ -744,9 +852,11 @@ def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE"
             continue
         t = round_to_tick(e + rule["target_r"] * risk, "down")
         oc = None
+        gx = None
         for b in D[kk + 1:L + 1]:
             if b["l"] <= s:
                 oc = "stop"
+                gx = min(b["o"], s)
                 break
             if b["h"] >= t:
                 oc = "target"
@@ -755,9 +865,11 @@ def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE"
         R = (t - e) / risk if oc == "target" else -1.0 if oc == "stop" else (cl - e) / risk
         x = t if oc == "target" else s if oc == "stop" else cl
         q = qty_rule(e, risk)
+        er, xr = e * (1 + slip_bps / 1e4), (gx if gx is not None else x) * (1 - slip_bps / 1e4)
         trades.append({"date": d, "time": clock(OPEN_MIN + 5 * (kk + 1)), "entry": e, "stop": s, "target": t,
                        "outcome": oc or "close", "R": round(R, 2), "qty": q,
-                       "R_net": round(net_R(R, e, x, risk, q, product, exchange), 2)})
+                       "R_net": round(net_R(R, e, x, risk, q, product, exchange), 2),
+                       "R_real": round(net_R((xr - er) / risk, er, xr, risk, q, product, exchange), 2)})
     return {
         "sessions": len(sessions), "triggered": len(trades),
         "target": sum(1 for x in trades if x["outcome"] == "target"),
@@ -766,6 +878,8 @@ def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE"
         "green": sum(1 for x in trades if x["R"] > 0),
         "avg_R": round(statistics.mean(x["R"] for x in trades), 3) if trades else None,
         "avg_R_net": round(statistics.mean(x["R_net"] for x in trades), 3) if trades else None,
+        "avg_R_real": round(statistics.mean(x["R_real"] for x in trades), 3) if trades else None,
+        "wilson_target": wilson(sum(1 for x in trades if x["outcome"] == "target"), len(trades)),
         "rule": rule, "trades": trades,
     }
 
@@ -888,6 +1002,8 @@ def normalize_plan(raw, src="flags"):
         "tick": raw.get("tick") if raw.get("tick") is not None else tick_size(entry),
         "product": product, "flat_by": raw.get("flat_by"), "qty": qty, "from": src,
     }
+    if isinstance(raw.get("manage"), dict):
+        out["manage"] = raw["manage"]      # india-exit's trade management: the breakeven move is replayed
     return out
 
 
@@ -991,7 +1107,8 @@ def verdict_notes(mc):
 
 
 def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo",
-                 qty=None, risk_inr=None, cas=None, cas_how=None, broker_bars=None):
+                 qty=None, risk_inr=None, cas=None, cas_how=None, broker_bars=None, slip_bps=DEFAULT_SLIP_BPS,
+                 block=1, boots=0):
     """Chart JSON text + a normalized plan -> the timemachine.json document.
     cas: True / False / None (unknown: the stricter CAS rules). broker_bars: bars from
     read_broker_bars that replace the plan day's Yahoo bars; the history stays on Yahoo."""
@@ -1001,6 +1118,10 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         raise TMError("--replays must be between 1 and 1,000,000")
     if not 0 <= window <= 10:
         raise TMError("--window must be between 0 and 10 bars")
+    if not 1 <= block <= 24:
+        raise TMError("--block must be between 1 and 24 bars")
+    if not 0 <= slip_bps <= 200:
+        raise TMError("--slippage-bps must be between 0 and 200")
     sym, exchange = plan["symbol"], plan["exchange"]
     ysym = yahoo_symbol(sym, exchange)
     result = chart_result(text, ysym)
@@ -1084,8 +1205,16 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     shares, how = resolve_qty(plan, qty, risk_inr)
     flat = charges(plan["entry"] * shares, plan["entry"] * shares, plan["product"], exchange)
     pool = build_pool(sessions)
+    man = plan.get("manage") if isinstance(plan.get("manage"), dict) else {}
+    be = None
+    if isinstance(man.get("breakeven_price"), (int, float)) and man["breakeven_price"] > plan["entry"]:
+        be = (float(man["breakeven_price"]), float(man.get("breakeven_stop") or plan["entry"]))
     mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window,
-                  shares, plan["product"], exchange, nbars)
+                  shares, plan["product"], exchange, nbars, slip_bps, block, be)
+    ci = confidence(sessions, plan["entry"], plan["stop"], plan["target"], k, last, boots, BOOT_REPLAYS, seed,
+                    window, shares, plan["product"], exchange, nbars)
+    if ci:
+        mc["ci"] = ci
     mc = dict(mc, until=clock(until_min), until_from=until_from, pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0], qty=shares, qty_from=how, product=plan["product"],
               charges_round_trip=flat["total"], charges_parts=flat,
@@ -1101,7 +1230,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         else:
             budget = DEFAULT_RISK_INR if risk_inr is None else risk_inr
             qrule = lambda e, r: max(1, int(math.floor(budget / r + 1e-9)))
-        history = history_replay(sessions, rule, last, qrule, plan["product"], exchange)
+        history = history_replay(sessions, rule, last, qrule, plan["product"], exchange, slip_bps)
     else:
         history = {"sessions": len(sessions), "triggered": 0, "rule": None, "trades": [],
                    "note": "skipped: the history replay knows the opening-range breakout (orb) only, "
@@ -1123,6 +1252,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         "history": history,
         "verdict": verdict(mc),
         "verdict_notes": verdict_notes(mc),
+        "evidence": evidence_line(dict(mc, pool_sessions=len(sessions)), history),
         "warnings": warn,
         "note": ("A simulation built from %s's own last %d full sessions. It is not a prediction: results, "
                  "news and circuit limits can do things those sessions never did. Same seed, same numbers."
@@ -1168,8 +1298,20 @@ def report(doc):
         "  Average R: %+.3f net of charges, for %s: about %s a round trip (%s, %s) = %.3fR."
         % (m["avg_R_net"], m["qty_from"], inr(m["charges_round_trip"]), m["product"], p["exchange"],
            m["charges_R"]),
-        "",
     ]
+    if "avg_R_real" in m:
+        lines.append("  Average R: %+.3f with realistic fills (%g bps slippage in and out, a gap through the stop "
+                     "fills at the bar's open: %s of replays; worst %+.2fR)."
+                     % (m["avg_R_real"], m.get("slippage_bps", 0), pc(m.get("p_gap_stop", 0)),
+                        m.get("worst_R_real", -1)))
+    if m.get("managed"):
+        mg = m["managed"]
+        lines.append("  Managed: moving the stop to %.2f once %.2f trades gives %+.3fR net (%s of replays scratch "
+                     "at the new stop)." % (mg["breakeven_stop"], mg["breakeven_trigger"], mg["avg_R_net"],
+                                           pc(mg["p_scratch"])))
+    if (m.get("block") or 1) > 1:
+        lines.append("  Bars drawn in runs of %d from one past session (--block %d)." % (m["block"], m["block"]))
+    lines.append("")
     if h.get("rule"):
         ru = h["rule"]
         stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low"}.get(
@@ -1177,14 +1319,19 @@ def report(doc):
         if h["triggered"]:
             lines.append("History: the same rule (%d-min opening range, stop at the %s, %gR target) on each of "
                          "those %d real sessions fired %d times: %d target, %d stop, %d neither. "
-                         "Average R %+.3f gross, %+.3f net of charges."
+                         "Average R %+.3f gross, %+.3f net of charges%s."
                          % (ru["or_minutes"], stop_words, ru["target_r"], h["sessions"], h["triggered"],
-                            h["target"], h["stop"], h["close"], h["avg_R"], h["avg_R_net"]))
+                            h["target"], h["stop"], h["close"], h["avg_R"], h["avg_R_net"],
+                            ", %+.3f with realistic fills" % h["avg_R_real"] if h.get("avg_R_real") is not None
+                            else ""))
         else:
             lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
     else:
         lines.append("History: " + h.get("note", "skipped."))
-    lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or []) + [""]
+    lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or [])
+    if doc.get("evidence"):
+        lines.append(doc["evidence"])
+    lines.append("")
     for w in doc.get("warnings") or []:
         lines.append("Note: " + w + ".")
     if doc["data"]["short_sessions_left_out"]:
@@ -1268,7 +1415,7 @@ def compute(a):
                           online=not a.offline)
     broker = read_broker_bars(a.broker_bars, now) if a.broker_bars else None
     return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source, a.qty, a.risk_inr,
-                        cas, how, broker)
+                        cas, how, broker, a.slippage_bps, a.block, a.boots)
 
 
 def cmd_run(a):
@@ -1331,6 +1478,13 @@ def main(argv=None):
         p.add_argument("--replays", type=int, default=10000)
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")
+        p.add_argument("--slippage-bps", type=float, default=DEFAULT_SLIP_BPS,
+                       help="for the realistic-fills line: slippage against you on each fill (default %g bps)"
+                       % DEFAULT_SLIP_BPS)
+        p.add_argument("--block", type=int, default=1,
+                       help="draw runs of N consecutive bars from one past session (default 1: single bars)")
+        p.add_argument("--boots", type=int, default=DEFAULT_BOOTS,
+                       help="session-bootstrap rounds for the 90-percent interval (default %d; 0 = off)" % DEFAULT_BOOTS)
         p.add_argument("--until", help="end each replay at this IST time (default the plan's flat_by, else 15:00 CAS / 15:10)")
         p.add_argument("--offline", metavar="FILE", help="a saved Yahoo chart JSON (.json or .json.gz), no network")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 09:55" IST, or ISO with Z)')

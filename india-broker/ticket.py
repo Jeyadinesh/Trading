@@ -24,6 +24,26 @@ work around the one moment that matters, your yes:
   flatten   builds a SELL ticket that closes a symbol's position by flat_by.
             It still goes through india-risk and your yes.
   log       prints today's decisions.
+  reconcile compares a saved Kite get_positions (and get_orders) answer with what the pack
+            recorded. It finds exit legs left open on a position that is already flat (an
+            SL-M that would SELL shares you no longer hold and open a short) and positions
+            the pack does not know about, prints the cancel_order calls that fix them, and
+            writes trader-in/state/reconcile.json, which india-risk needs before a LIVE entry.
+  panic     the kill switch: from saved get_positions / get_orders answers, the cancel_order
+            calls for every open pack exit leg and one MARKET SELL ticket per open MIS position,
+            written to trader-in/orders.json for india-risk (exits always pass) and your yes,
+            one order at a time.
+  journal   your trades from the fills in the log: each round trip with its R multiple, the
+            slippage from the plan's entry, charges, and the totals: win rate (with a 90 %
+            interval), average R, expectancy, worst drawdown, by setup and by stock.
+  paper-run PAPER: walks saved 5- or 1-minute bars (Yahoo chart or Kite candles) from the
+            fill onwards and fills the stop, the target or the flat-by exit itself, stop first
+            when one bar touches both, so paper results do not depend on someone watching.
+
+Exit legs. "exit_mode": "both" places the SL-M stop and the LIMIT target after the fill;
+they do not cancel each other. "stop-only" (config.example.json) places only the
+protective SL-M: the target is an alert (india-alerts), and when it rings you cancel the
+SL-M first and then sell. No leg can be left behind to open a short.
 
     python3 ticket.py show
     python3 ticket.py approve --index 1 --reply "yes"
@@ -397,8 +417,9 @@ def tool_input(order):
     return {k: _typed(k, order[k]) for k in KITE_FIELDS if k in order and order[k] is not None}
 
 
-def exit_calls(order, last_price=None):
-    """[(tool, arguments)] for the exit legs, placed after the entry fills."""
+def exit_calls(order, last_price=None, mode="both"):
+    """[(tool, arguments)] for the exit legs, placed after the entry fills. mode "stop-only": the MIS stop leg
+    alone (the target is watched by india-alerts), so no leg can outlive the position."""
     ep = order.get("exit_plan") if isinstance(order.get("exit_plan"), dict) else None
     if not ep:
         return []
@@ -411,9 +432,21 @@ def exit_calls(order, last_price=None):
         g["last_price"] = lp
         out.append(("place_gtt_order", {k: _typed(k, g[k]) for k in GTT_CALL_FIELDS if g.get(k) is not None}))
     for leg in ("stop_leg", "target_leg"):
+        if leg == "target_leg" and str(mode).lower() == "stop-only":
+            continue
         if isinstance(ep.get(leg), dict):
             out.append(("place_order", tool_input(ep[leg])))
     return out
+
+
+def exit_mode(cfg):
+    m = str((cfg or {}).get("exit_mode") or "both").lower()
+    return "stop-only" if m == "stop-only" else "both"
+
+
+STOP_ONLY_NOTE = ("exit_mode stop-only: only the protective SL-M goes to Kite. The target %s is an alert "
+                  "(india-alerts add --from-plan): when it rings, cancel the SL-M first (cancel_order), then "
+                  "sell (ticket.py flatten). No leg is left to sell shares you no longer hold.")
 
 
 def legs(order):
@@ -626,13 +659,16 @@ def render(order, idx, total, cfg, risk, state, today, kite=None):
     else:
         lines.append("  Step 1, Claude calls Kite MCP:")
     lines.extend(_call_lines("place_order", tool_input(order)))
-    calls = exit_calls(order)
+    mode = exit_mode(cfg)
+    calls = exit_calls(order, mode=mode)
     if calls:
         lines.append("  Step 2, after the entry fills, the exit legs (same yes, each its own Allow once card):")
         for tool, args in calls:
             lines.extend(_call_lines(tool, args))
         if order["exit_plan"].get("gtt"):
             lines.append("  The GTT's last_price is the fill price. One leg triggering cancels the other.")
+        elif mode == "stop-only":
+            lines.append("  " + STOP_ONLY_NOTE % _p(legs(order)[2]))
         else:
             lines.append("  Zerodha has no bracket orders: when the stop or the target fills, cancel the other "
                          "one at once (cancel_order).")
@@ -707,13 +743,15 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NS
     return pf
 
 
-def log_fill(state_path, now, today, symbol, side, qty, price, paper=False):
+def log_fill(state_path, now, today, symbol, side, qty, price, paper=False, note=None, at=None):
     state = load_state(state_path)
-    rec = {"at": ist_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
+    rec = {"at": at or ist_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
            "qty": int(float(qty)), "price": float(price),
            "plain": "%s %s %s at %s" % (side.upper(), _n(qty), symbol.upper(), _p(price))}
     if paper:
         rec["paper_fill"] = True
+    if note:
+        rec["exit"] = note
     state.setdefault("orders", []).append(rec)
     write_json(state_path, state)
 
@@ -775,6 +813,10 @@ def _record(order, a, now, today, rv, cfg, status, extra=None):
            "product": order.get("product"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order), "status": status, "paper": bool(cfg.get("paper", True)),
            "broker": cfg.get("broker", "zerodha")}
+    pl = order.get("plan") if isinstance(order.get("plan"), dict) else {}
+    for k, v in (("plan_entry", _f(pl.get("entry"))), ("target", legs(order)[2]), ("setup", pl.get("setup"))):
+        if v is not None:
+            rec[k] = v
     rec.update(extra or {})
     return rec
 
@@ -803,6 +845,11 @@ def cmd_approve(a):
             price, src = _f((order.get("plan") or {}).get("entry")) or (rv or {}).get("entry_ref"), "the plan's entry"
         if not price:
             raise TicketError("paper fill needs a price: pass --fill-price (Kite get_ltp, or india-alerts quote)")
+        slip = float(cfg.get("slippage_bps") or 0)
+        if slip and str(order.get("order_type")).upper() == "MARKET":
+            side0 = str(order.get("transaction_type", "")).lower()
+            price = price * (1 + slip / 10000.0) if side0 == "buy" else price * (1 - slip / 10000.0)
+            src += ", plus %s bps slippage" % _n(slip)
         price = round_to_tick(price)
         state["orders"].append(_record(order, a, now, today, rv, cfg, "placed",
                                        {"paper_fill": True, "broker_order_id": "PAPER-%s-%d" % (today, a.index)}))
@@ -844,8 +891,8 @@ def cmd_decline(a):
     return 0
 
 
-def print_exits(order, last_price):
-    calls = exit_calls(order, last_price)
+def print_exits(order, last_price, mode="both"):
+    calls = exit_calls(order, last_price, mode)
     if not calls:
         return
     print("Now the exit legs. Each is its own Kite call with its own Allow once card:")
@@ -853,7 +900,9 @@ def print_exits(order, last_price):
         print("  %s with exactly:" % tool)
         for l in json.dumps(args, indent=2, ensure_ascii=False).splitlines():
             print("    " + l)
-    if not order["exit_plan"].get("gtt"):
+    if not order["exit_plan"].get("gtt") and mode == "stop-only":
+        print(STOP_ONLY_NOTE % _p(legs(order)[2]))
+    elif not order["exit_plan"].get("gtt"):
         print("When one of them fills, cancel the other at once: get_orders, then cancel_order "
               "(variety regular, its order_id).")
 
@@ -869,7 +918,8 @@ def cmd_result(a):
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
     new = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
            "side": rec["side"], "plain": rec["plain"], "status": a.status}
-    for k in ("exchange", "qty", "product", "kind", "max_loss", "stop", "paper", "broker"):
+    for k in ("exchange", "qty", "product", "kind", "max_loss", "stop", "paper", "broker", "plan_entry", "target",
+              "setup"):
         if rec.get(k) is not None:
             new[k] = rec[k]
     if a.broker_id:
@@ -885,7 +935,7 @@ def cmd_result(a):
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
         print("Added the fill to %s." % a.portfolio)
         if rec.get("kind") == "entry":
-            print_exits(order, _f(a.filled_price))
+            print_exits(order, _f(a.filled_price), exit_mode(cfg))
     elif a.status == "placed":
         print("When it fills (get_order_history %s), record it: ticket.py result again with --filled-qty and "
               "--filled-price, or ticket.py fill" % (a.broker_id or "ORDER_ID"))
@@ -902,7 +952,7 @@ def cmd_exits(a):
         print("PAPER: no Kite calls. The stop %s and target %s are simulated: india-alerts watches them; "
               "record the one that hits with ticket.py fill." % (_p(stop), _p(target)))
         return 0
-    print_exits(order, _f(a.last_price))
+    print_exits(order, _f(a.last_price), exit_mode(cfg))
     return 0
 
 
@@ -1001,6 +1051,386 @@ def cmd_log(a):
     return 0
 
 
+# ---------------------------------------------------------------- reconcile, panic: what Kite holds vs the log
+
+OPEN_STATUSES_DONE = {"COMPLETE", "CANCELLED", "REJECTED"}
+
+
+def _unwrap(doc, key=None):
+    """A saved Kite MCP answer: the bare value, or {"data": ...}; get_positions is {"net": [...], "day": [...]}."""
+    if isinstance(doc, dict) and "data" in doc and not (key and key in doc):
+        doc = doc["data"]
+    if key and isinstance(doc, dict):
+        doc = doc.get(key, [])
+    return doc if isinstance(doc, list) else []
+
+
+def kite_positions(doc):
+    """{(SYMBOL, PRODUCT): net quantity} from get_positions (the "net" list), zero rows left out."""
+    out = {}
+    for r in _unwrap(doc, "net"):
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("tradingsymbol", "")).upper()
+        q = _f(r.get("quantity")) or 0.0
+        if sym and abs(q) > 1e-9:
+            key = (sym, str(r.get("product", "MIS")).upper())
+            out[key] = out.get(key, 0.0) + q
+    return out
+
+
+def kite_open_orders(doc):
+    """The orders still working at Kite (not COMPLETE / CANCELLED / REJECTED) from get_orders."""
+    out = []
+    for r in _unwrap(doc):
+        if isinstance(r, dict) and str(r.get("status", "")).upper() not in OPEN_STATUSES_DONE:
+            out.append(r)
+    return out
+
+
+def pack_holdings(portfolio):
+    out = {}
+    for p in (portfolio or {}).get("positions", []):
+        sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+        q = _f(p.get("shares", p.get("qty"))) or 0.0
+        if sym and q:
+            key = (sym, str(p.get("product") or "MIS").upper())
+            out[key] = out.get(key, 0.0) + q
+    return out
+
+
+def reconcile(positions, orders, portfolio=None):
+    """-> {"problems": [...], "cancel": [(tool, args, why)], "positions": {...}}. A working SELL order bigger
+    than what is held in that stock and product is an orphan: when it triggers it sells shares you do not have
+    and opens a short (MIS allows it). A position the pack's portfolio does not match is a problem too."""
+    held = kite_positions(positions)
+    problems, cancel = [], []
+    for o in kite_open_orders(orders):
+        if str(o.get("transaction_type", "")).upper() != "SELL":
+            continue
+        sym, prod = str(o.get("tradingsymbol", "")).upper(), str(o.get("product", "MIS")).upper()
+        q = _f(o.get("pending_quantity")) or _f(o.get("quantity")) or 0.0
+        have = held.get((sym, prod), 0.0)
+        if q > have + 1e-9:
+            why = ("orphan: %s %s SELL %s %s (%s, order %s, %s) is still working but you hold %s: if it triggers it "
+                   "sells shares you do not have and opens a short. Cancel it"
+                   % (o.get("order_type", "?"), prod, _n(q), sym, "trigger %s" % _p(_f(o["trigger_price"]))
+                      if _f(o.get("trigger_price")) else "price %s" % _p(_f(o.get("price")) or 0),
+                      o.get("order_id", "?"), str(o.get("status", "")).lower(), _n(have)))
+            problems.append(why)
+            cancel.append(("cancel_order", {"variety": o.get("variety") or "regular",
+                                            "order_id": str(o.get("order_id", ""))}, why))
+    if portfolio is not None:
+        mine = pack_holdings(portfolio)
+        for key in sorted(set(held) | set(mine)):
+            k, m = held.get(key, 0.0), mine.get(key, 0.0)
+            if abs(k - m) > 1e-9:
+                problems.append("position: Kite holds %s %s %s, the pack's portfolio says %s. Record the fill "
+                                "(ticket.py fill) or check get_trades" % (_n(k), key[0], key[1], _n(m)))
+    return {"problems": problems, "cancel": cancel,
+            "positions": {"%s:%s" % k: v for k, v in sorted(held.items())}}
+
+
+def cmd_reconcile(a):
+    now, today = _clock(a)
+    pos = read_json(a.positions, "get_positions answer (save Kite's get_positions verbatim)")
+    ords = read_json(a.kite_orders, "get_orders answer", required=False) if a.kite_orders else None
+    pf = read_json(a.portfolio, "portfolio", required=False)
+    res = reconcile(pos, ords or [], pf)
+    doc = {"date": today, "at": ist_iso(now), "problems": res["problems"], "positions": res["positions"],
+           "cancel": [args for _, args, _ in res["cancel"]], "orders_checked": ords is not None}
+    if ords is None:
+        doc["problems"] = res["problems"] + ["orders: no get_orders answer given, so open exit legs were not "
+                                             "checked (pass --kite-orders)"]
+    write_json(a.out, doc)
+    if not doc["problems"]:
+        print("Reconciled at %s IST: Kite's positions match the pack, no exit leg is left on a flat position." %
+              ist_iso(now)[11:16])
+    for x in doc["problems"]:
+        print("PROBLEM: " + x)
+    for tool, args, _ in res["cancel"]:
+        print("  %s with exactly: %s   (Needs approval: Allow once)" % (tool, json.dumps(args)))
+    print("Wrote %s. india-risk reads it: a LIVE entry needs a clean one from the last 30 minutes." % a.out)
+    return 0 if not doc["problems"] else 1
+
+
+def cmd_panic(a):
+    """Every pack exit leg cancelled and every MIS position closed: the calls and the tickets, nothing placed."""
+    cfg = read_json(a.config, "config", required=False) or {}
+    now, today = _clock(a)
+    held = kite_positions(read_json(a.positions, "get_positions answer (save Kite's get_positions verbatim)"))
+    ords = kite_open_orders(read_json(a.kite_orders, "get_orders answer", required=False) or [])
+    cancels = [o for o in ords if str(o.get("transaction_type", "")).upper() == "SELL"
+               and (not a.pack_only or str(o.get("tag", "")).lower().startswith("india"))]
+    tickets = []
+    for (sym, prod), q in sorted(held.items()):
+        if prod != "MIS" or q <= 0:
+            continue
+        tickets.append({"variety": "regular", "exchange": "NSE", "tradingsymbol": sym, "transaction_type": "SELL",
+                        "quantity": int(q), "product": "MIS", "order_type": "MARKET", "validity": "DAY",
+                        "tag": "indiapanic", "why": "kill switch: close the whole %s MIS position" % sym,
+                        "plan": {"symbol": sym, "exchange": "NSE"}})
+    print("KILL SWITCH at %s IST. Nothing is placed by this tool." % ist_iso(now)[11:16])
+    print("1. Cancel these working SELL orders first, so they cannot sell the same shares again "
+          "(each its own Allow once card):")
+    for o in cancels:
+        print("   cancel_order with exactly: %s   (%s %s %s)" % (
+            json.dumps({"variety": o.get("variety") or "regular", "order_id": str(o.get("order_id", ""))}),
+            o.get("order_type"), o.get("tradingsymbol"), _n(_f(o.get("quantity")) or 0)))
+    if not cancels:
+        print("   none")
+    if not tickets:
+        print("2. No open MIS position to close.")
+        return 0
+    doc = {"created_by": "india-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
+           "paper": bool(cfg.get("paper", True)), "broker": "zerodha", "currency": "INR",
+           "note": "Kill switch. Exits only: india-risk never blocks them by a day limit. Still one yes per order.",
+           "source": "ticket.py panic on %s" % today, "orders": tickets}
+    write_json(a.orders, doc)
+    print("2. Wrote %d MARKET SELL ticket%s to %s: %s." % (len(tickets), "" if len(tickets) == 1 else "s", a.orders,
+                                                         ", ".join("%s %s" % (t["tradingsymbol"], t["quantity"])
+                                                                   for t in tickets)))
+    print("3. india-risk check.py (exits pass), then ticket.py show and a yes for each.")
+    return 0
+
+
+# ---------------------------------------------------------------- the journal
+
+def wilson(k, n, z=1.645):
+    """90 % Wilson interval for k wins in n trades, as fractions."""
+    if not n:
+        return None
+    p = float(k) / n
+    den = 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / den
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+    return max(0.0, mid - half), min(1.0, mid + half)
+
+
+def _charges(buy_value, sell_value, product="MIS", exchange="NSE"):
+    """Zerodha's equity charges, as in india-budget and india-risk (list as of 2026-10)."""
+    intraday = str(product).upper() == "MIS"
+    turnover = buy_value + sell_value
+    brok = (min(20.0, 0.0003 * buy_value) + min(20.0, 0.0003 * sell_value)) if intraday else 0.0
+    stt = 0.00025 * sell_value if intraday else 0.001 * turnover
+    exch = (0.0000375 if str(exchange).upper() == "BSE" else 0.0000297) * turnover
+    sebi = turnover * 10.0 / 1e7
+    stamp = (0.00003 if intraday else 0.00015) * buy_value
+    gst = 0.18 * (brok + exch + sebi)
+    return round(brok + stt + exch + sebi + stamp + gst, 2)
+
+
+def journal(state, days=None):
+    """Round trips from the fills (oldest lot first), each tied to the entry record india-risk passed (stop,
+    plan entry, setup) for its R multiple and slippage."""
+    recs = (state or {}).get("orders", [])
+    entries = {}
+    for r in recs:
+        if r.get("status") == "placed" and r.get("kind", "entry") == "entry" and str(r.get("side")) == "buy":
+            entries.setdefault((r.get("symbol"), rec_day(r)), r)
+    lots, trades = {}, []
+    for r in recs:
+        if r.get("status") != "filled":
+            continue
+        day = rec_day(r)
+        if days and day not in days:
+            continue
+        sym, side = str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()
+        q, px = _f(r.get("qty")) or 0.0, _f(r.get("price"))
+        if px is None or q <= 0:
+            continue
+        book = lots.setdefault(sym, [])
+        if side == "buy":
+            book.append({"qty": q, "px": px, "day": day, "at": r.get("at"), "entry": entries.get((sym, day)) or {}})
+            continue
+        left = q
+        while left > 1e-9 and book:
+            lot = book[0]
+            take = min(left, lot["qty"])
+            e = lot["entry"]
+            gross = take * (px - lot["px"])
+            ch = _charges(take * lot["px"], take * px, e.get("product") or "MIS", e.get("exchange") or "NSE")
+            stop = _f(e.get("stop"))
+            risk = (lot["px"] - stop) if stop and lot["px"] > stop else None
+            pe = _f(e.get("plan_entry"))
+            trades.append({"day": lot["day"], "symbol": sym, "qty": take, "buy": lot["px"], "sell": px,
+                           "exit": r.get("exit"), "setup": e.get("setup") or "?", "gross": round(gross, 2),
+                           "charges": ch, "net": round(gross - ch, 2),
+                           "r": round((gross - ch) / (risk * take), 2) if risk else None,
+                           "entry_slip_r": round((lot["px"] - pe) / risk, 3) if risk and pe else None,
+                           "paper": bool(r.get("paper_fill"))})
+            lot["qty"] -= take
+            left -= take
+            if lot["qty"] <= 1e-9:
+                book.pop(0)
+    return trades
+
+
+def summarize(trades):
+    n = len(trades)
+    if not n:
+        return None
+    wins = sum(1 for t in trades if t["net"] > 0)
+    rs = [t["r"] for t in trades if t["r"] is not None]
+    eq, peak, dd = 0.0, 0.0, 0.0
+    for t in trades:
+        eq += t["net"]
+        peak = max(peak, eq)
+        dd = min(dd, eq - peak)
+    slips = [t["entry_slip_r"] for t in trades if t["entry_slip_r"] is not None]
+    return {"trades": n, "wins": wins, "win_rate": round(wins / float(n), 3), "win_rate_90": wilson(wins, n),
+            "net": round(sum(t["net"] for t in trades), 2), "charges": round(sum(t["charges"] for t in trades), 2),
+            "avg_r": round(sum(rs) / len(rs), 3) if rs else None, "expectancy_inr": round(eq / n, 2),
+            "max_drawdown": round(dd, 2), "avg_entry_slip_r": round(sum(slips) / len(slips), 3) if slips else None}
+
+
+def cmd_journal(a):
+    state = load_state(a.state)
+    now, today = _clock(a)
+    days = None if a.all else {today}
+    if a.days:
+        start = to_ist(now).date() - datetime.timedelta(days=a.days - 1)
+        days = {(start + datetime.timedelta(days=i)).isoformat() for i in range(a.days)}
+    trades = journal(state, days)
+    if a.json:
+        groups = {}
+        for t in trades:
+            groups.setdefault("setup:" + t["setup"], []).append(t)
+            groups.setdefault("symbol:" + t["symbol"], []).append(t)
+        print(json.dumps({"trades": trades, "total": summarize(trades),
+                          "groups": {k: summarize(v) for k, v in sorted(groups.items())}}, indent=2))
+        return 0 if trades else 1
+    if not trades:
+        print("No closed trades%s. A trade appears here once its sell is recorded (paper-run, fill or result)."
+              % ("" if a.all or a.days else " today"))
+        return 1
+    for t in trades:
+        print("%s  %-10s %4s  buy %s  sell %s  net %s  %s%s%s" % (
+            t["day"], t["symbol"], _n(t["qty"]), _p(t["buy"]), _p(t["sell"]), _money(t["net"]),
+            ("%+.2fR" % t["r"]) if t["r"] is not None else "R n/a",
+            ("  (%s)" % t["exit"]) if t.get("exit") else "", "  paper" if t["paper"] else ""))
+    s_ = summarize(trades)
+    lo, hi = s_["win_rate_90"]
+    print("%d trade%s: %d won (%.0f %%; 90 %% interval %.0f-%.0f %%), net %s after %s charges, average %s, "
+          "expectancy %s a trade, worst drawdown %s." % (
+              s_["trades"], "" if s_["trades"] == 1 else "s", s_["wins"], 100 * s_["win_rate"], 100 * lo, 100 * hi,
+              _money(s_["net"]), _money(s_["charges"]),
+              ("%+.2fR" % s_["avg_r"]) if s_["avg_r"] is not None else "R n/a", _money(s_["expectancy_inr"]),
+              _money(s_["max_drawdown"])))
+    if s_["avg_entry_slip_r"] is not None:
+        print("Entry slippage against the plan: %+.3fR on average." % s_["avg_entry_slip_r"])
+    if s_["trades"] < 30:
+        print("Under 30 trades: the interval is wide, so this says little yet about whether the setup works.")
+    return 0
+
+
+# ---------------------------------------------------------------- paper-run: fills from real bars
+
+def _bar_ts(text):
+    s_ = str(text).strip().replace("Z", "+00:00")
+    m = re.match(r"^(.*[T ]\d{2}:\d{2}(?::\d{2})?)([+-]\d{2})(\d{2})$", s_)
+    if m:
+        s_ = "%s%s:%s" % m.groups()
+    dt = datetime.datetime.fromisoformat(s_)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    return int(dt.timestamp())
+
+
+def parse_bars(doc):
+    """A saved Yahoo chart JSON or a broker candle file (Kite get_historical_data) -> [{"t","o","h","l","c"}]."""
+    out = []
+    if isinstance(doc, dict) and isinstance(doc.get("chart"), dict):
+        res = (doc["chart"].get("result") or [None])[0] or {}
+        q = ((res.get("indicators") or {}).get("quote") or [{}])[0] or {}
+        for i, t in enumerate(res.get("timestamp") or []):
+            row = [(q.get(k) or [None] * (i + 1))[i] if i < len(q.get(k) or []) else None
+                   for k in ("open", "high", "low", "close")]
+            if t is None or row[3] is None:
+                continue
+            o, h, l, c = [float(row[3] if x is None else x) for x in row]
+            out.append({"t": int(t), "o": o, "h": h, "l": l, "c": c})
+        return sorted(out, key=lambda b: b["t"])
+    if isinstance(doc, dict):
+        doc = doc.get("data")
+        if isinstance(doc, dict):
+            doc = doc.get("candles")
+    if not isinstance(doc, list):
+        return None
+    for c in doc:
+        if isinstance(c, list) and len(c) >= 5:
+            c = {"date": c[0], "open": c[1], "high": c[2], "low": c[3], "close": c[4]}
+        if not isinstance(c, dict) or "date" not in c or c.get("close") is None:
+            return None
+        cl = float(c["close"])
+        out.append({"t": _bar_ts(c["date"]), "o": float(c.get("open") or cl), "h": float(c.get("high") or cl),
+                    "l": float(c.get("low") or cl), "c": cl})
+    return sorted(out, key=lambda b: b["t"])
+
+
+def simulate_exit(bars, start_ts, stop, target, flat_ts, slip_bps=0.0):
+    """Walk the bars that start at or after start_ts. Stop first when one bar touches both (the conservative
+    call); a bar that opens through the stop fills at its open; the flat-by exit sells at the open of the first
+    bar at or after flat_ts. -> (outcome, price, bar start) or (None, None, last bar start) if still open."""
+    slip = float(slip_bps or 0) / 10000.0
+    last = None
+    for b in bars:
+        if b["t"] < start_ts:
+            continue
+        last = b["t"]
+        if flat_ts is not None and b["t"] >= flat_ts:
+            return "flat-by", b["o"] * (1 - slip), b["t"]
+        if stop is not None and b["l"] <= stop:
+            return "stop", min(b["o"], stop) * (1 - slip), b["t"]
+        if target is not None and b["h"] >= target:
+            return "target", max(b["o"], target), b["t"]
+    return None, None, last
+
+
+def cmd_paper_run(a):
+    orders, cfg, risk, state, today, now = _load(a)
+    if not cfg.get("paper", True):
+        raise TicketError("paper-run is for paper accounts only; a live account's exits are real Kite orders")
+    order = _pick(orders, a.index)
+    if not is_entry_with_exits(order):
+        raise TicketError("order %d has no exit plan" % a.index)
+    fp = fingerprint(order)
+    placed = [r for r in state.get("orders", []) if r.get("fingerprint") == fp and r.get("status") == "placed"
+              and rec_day(r) == today]
+    if not placed:
+        raise TicketError("order %d has no paper fill today: approve it first" % a.index)
+    sym = str(order.get("tradingsymbol", "")).upper()
+    pf = read_json(a.portfolio, "portfolio", required=False) or {}
+    qty = sum(_f(p.get("shares")) or 0 for p in pf.get("positions", []) if str(p.get("ticker", "")).upper() == sym)
+    if qty <= 0:
+        print("Nothing open in %s: its exit is already recorded." % sym)
+        return 1
+    bars = parse_bars(read_json(a.bars, "bars file (a saved Kite get_historical_data or Yahoo chart answer)"))
+    if not bars:
+        raise TicketError("%s is not a Kite candle or Yahoo chart file" % a.bars)
+    start = _bar_ts(placed[-1]["at"])
+    stop, _, target = legs(order)
+    plan = order.get("plan") or {}
+    cas, _ = cas_status(sym, plan, cfg, load_fo_list(a.fo_list)[0], None)
+    rules = session_rules(cas, today)
+    flat_by, _ = resolve_flat_by(plan.get("flat_by") or cfg.get("flat_by"), rules)
+    flat_ts = _bar_ts("%sT%s:00+05:30" % (today, flat_by))
+    outcome, px, t = simulate_exit(bars, start, stop, target, flat_ts, cfg.get("slippage_bps") or 0)
+    if outcome is None:
+        when = to_ist(datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t)).strftime("%H:%M") if t else "?"
+        print("Still open after the last bar (%s IST): neither the stop %s nor the target %s, and flat-by %s not "
+              "reached. Run again with newer bars." % (when, _p(stop), _p(target), flat_by))
+        return 1
+    px = round_to_tick(px)
+    at = ist_iso(datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t))
+    apply_fill(a.portfolio, cfg, sym, "sell", qty, px, today, order.get("exchange", "NSE"), order.get("product"))
+    log_fill(a.state, now, today, sym, "sell", qty, px, paper=True, note=outcome, at=at)
+    print("PAPER %s: SELL %s %s at %s, bar of %s IST (%s). Recorded; nothing went to Zerodha."
+          % (outcome.upper(), _n(qty), sym, _p(px), at[11:16], os.path.basename(a.bars)))
+    print("See it in the journal: ticket.py journal.")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Order tickets and your yes (india-broker). Never places orders.")
     sub = ap.add_subparsers(dest="cmd")
@@ -1060,6 +1490,31 @@ def main(argv=None):
     p.add_argument("--portfolio", default="trader-in/portfolio.json")
     p.add_argument("--config", default="trader-in/config.json")
     p.add_argument("--state", default="trader-in/state/broker.json")
+    p = sub.add_parser("reconcile", help="compare Kite's positions and orders with the pack: orphan exit legs")
+    clock(p)
+    p.add_argument("--positions", required=True, metavar="FILE", help="a saved Kite get_positions answer")
+    p.add_argument("--kite-orders", metavar="FILE", help="a saved Kite get_orders answer")
+    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--out", default="trader-in/state/reconcile.json")
+    p = sub.add_parser("panic", help="kill switch: cancel every working SELL leg and close every MIS position")
+    clock(p)
+    p.add_argument("--positions", required=True, metavar="FILE", help="a saved Kite get_positions answer")
+    p.add_argument("--kite-orders", metavar="FILE", help="a saved Kite get_orders answer")
+    p.add_argument("--orders", default="trader-in/orders.json", help="where the SELL tickets are written")
+    p.add_argument("--config", default="trader-in/config.json")
+    p.add_argument("--pack-only", action="store_true", help="cancel only orders tagged by this pack (india...)")
+    p = sub.add_parser("journal", help="your closed trades: R multiples, win rate, expectancy, drawdown")
+    clock(p)
+    p.add_argument("--state", default="trader-in/state/broker.json")
+    p.add_argument("--all", action="store_true", help="every day in the log, not just today")
+    p.add_argument("--days", type=int, help="the last N calendar days")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("paper-run", help="paper: fill the stop, target or flat-by exit from saved bars")
+    common(p)
+    p.add_argument("--index", type=int, required=True)
+    p.add_argument("--bars", required=True, metavar="FILE", help="saved Kite candles or Yahoo chart for the day")
+    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--fo-list", default="trader-in/fo_list.txt")
     p = sub.add_parser("flatten", help="a SELL ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
     p.add_argument("--qty", help="shares you hold, from get_positions (default: trader-in/portfolio.json)")
@@ -1083,7 +1538,9 @@ def main(argv=None):
         return 1
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
-                "exits": cmd_exits, "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
+                "exits": cmd_exits, "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log,
+                "reconcile": cmd_reconcile, "panic": cmd_panic, "journal": cmd_journal,
+                "paper-run": cmd_paper_run}[a.cmd](a)
     except TicketError as e:
         print("ticket.py: %s" % e, file=sys.stderr)
         return 1

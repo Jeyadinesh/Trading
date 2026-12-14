@@ -31,6 +31,18 @@ How many shares. Whole shares only (Indian equities have no fractions).
       cash           (budget minus the cash buffer) / entry
                      (and no more than the cash in trader-in/portfolio.json)
 
+More limits, when they apply:
+      day left       what is left of max_daily_loss_inr today (from india-broker's log,
+                     trader-in/state/broker.json): the realized loss plus the risk still
+                     open ("daily_loss_mode": "realized") or every entry's max loss
+                     ("committed"), so the order fits the day instead of being blocked
+      evidence       the time machine scored THIS plan below zero net of charges
+                     (trader-in/timemachine.json, the lower end of its interval when it
+                     has one): the max loss is cut to negative_evidence_risk_pct (50 %)
+A losing streak of max_consecutive_losses today is a refusal. "slippage_bps" adds that
+many basis points on the way in and out to the loss at the stop. --limit max places a
+LIMIT at the most you will pay: the plan's max_entry, else entry + max_chase_r x risk.
+
 Margin: MIS can be bought on up to 5x margin at Zerodha. This pack sizes on
 cash only unless "allow_margin": true (and even then it sizes on cash).
 
@@ -79,6 +91,11 @@ DEFAULTS = {
     "allow_short": False,
     "cas_symbols_extra": [],
     "non_cas_symbols": [],
+    "daily_loss_mode": "committed",
+    "max_consecutive_losses": None,
+    "slippage_bps": 0,
+    "max_chase_r": 0.1,
+    "negative_evidence_risk_pct": 50,
 }
 EPS = 1e-9
 FRESH_MINUTES = 15
@@ -463,28 +480,95 @@ def shares_for(inr_amount, per_share):
     return u // p
 
 
-def loss_at_stop(qty, entry, stop, product="MIS", exchange="NSE"):
-    """(rupees lost if the stop fills exactly at the stop, the charges dict). Charges: buy at the
-    entry, sell at the stop."""
+def loss_at_stop(qty, entry, stop, product="MIS", exchange="NSE", slip_bps=0.0):
+    """(rupees lost if the stop fills at the stop, the charges dict). Charges: buy at the entry, sell at the
+    stop. slip_bps: that many basis points of the price lost on the way in and again on the way out."""
     if qty <= 0:
         return 0.0, charges(0, 0, product, exchange)
     ch = charges(qty * entry, qty * stop, product, exchange)
-    return round(qty * (paise(entry) - paise(stop)) / 100.0 + ch["total"], 2), ch
+    slip = qty * (entry + stop) * float(slip_bps or 0) / 10000.0
+    return round(qty * (paise(entry) - paise(stop)) / 100.0 + ch["total"] + slip, 2), ch
 
 
-def max_loss_shares(cap, entry, stop, product="MIS", exchange="NSE"):
-    """The most whole shares whose loss at the stop, charges included, fits in cap."""
+def max_loss_shares(cap, entry, stop, product="MIS", exchange="NSE", slip_bps=0.0):
+    """The most whole shares whose loss at the stop, charges (and slippage) included, fits in cap."""
     risk = (paise(entry) - paise(stop)) / 100.0
     if cap is None or cap <= 0 or risk <= 0:
         return 0
     n = int(math.floor(cap / risk + EPS))
-    while n > 0 and loss_at_stop(n, entry, stop, product, exchange)[0] > cap + 0.005:
+    while n > 0 and loss_at_stop(n, entry, stop, product, exchange, slip_bps)[0] > cap + 0.005:
         n -= 1
     return n
 
 
+def day_state(state, today, cfg):
+    """What today's trading has used of the daily loss limit, from india-broker's log: {"used", "realized",
+    "open_risk", "committed", "streak", "trades"}. Closed trades are the fills matched oldest lot first (the same
+    rule as india-risk); charges are Zerodha's intraday round trip."""
+    recs = [r for r in (state or {}).get("orders", []) if str(r.get("date") or str(r.get("at", ""))[:10]) == today]
+    entries = [r for r in recs if r.get("status") == "placed" and (r.get("kind") == "entry" or (
+        not r.get("kind") and str(r.get("side", "")).lower() == "buy"))]
+    committed = sum(_f(r.get("max_loss")) or 0.0 for r in entries)
+    lots, trades = {}, []
+    for r in recs:
+        if r.get("status") != "filled":
+            continue
+        sym, side = str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()
+        q, px = _f(r.get("qty")) or 0.0, _f(r.get("price"))
+        if px is None or q <= 0:
+            continue
+        book = lots.setdefault(sym, [])
+        if side == "buy":
+            book.append([q, px])
+            continue
+        left = q
+        while left > EPS and book:
+            take, bpx = min(left, book[0][0]), book[0][1]
+            net = take * (px - bpx) - charges(take * bpx, take * px, "MIS", "NSE")["total"]
+            trades.append({"symbol": sym, "net": round(net, 2)})
+            book[0][0] -= take
+            left -= take
+            if book[0][0] <= EPS:
+                book.pop(0)
+    closed = {t["symbol"] for t in trades}
+    open_risk = sum(_f(r.get("max_loss")) or 0.0 for r in entries
+                    if sum(l[0] for l in lots.get(str(r.get("symbol", "")).upper(), [])) > EPS
+                    or str(r.get("symbol", "")).upper() not in closed)
+    realized = round(sum(t["net"] for t in trades), 2)
+    streak = 0
+    for t in reversed(trades):
+        if t["net"] < 0:
+            streak += 1
+        else:
+            break
+    realized_mode = str((cfg or {}).get("daily_loss_mode") or "committed").lower() == "realized"
+    used = (max(0.0, -realized) + open_risk) if realized_mode else committed
+    return {"used": round(used, 2), "realized": realized, "open_risk": round(open_risk, 2),
+            "committed": round(committed, 2), "streak": streak, "trades": len(trades),
+            "mode": "realized" if realized_mode else "committed"}
+
+
+def evidence_r(doc, plan):
+    """(net R to judge, words) from the time-machine run for THIS plan (trader-in/timemachine.json), or (None, why)."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("plan"), dict) or not isinstance(plan, dict):
+        return None, "no time-machine run"
+    tp = doc["plan"]
+    same = str(tp.get("symbol", "")).upper() == str(plan.get("symbol", "")).upper() and all(
+        _f(tp.get(k)) is not None and _f(plan.get(k)) is not None and abs(_f(tp[k]) - _f(plan[k])) < 0.005
+        for k in ("entry", "stop", "target"))
+    if not same:
+        return None, "the time-machine run is for another plan"
+    mc = doc.get("mc") or {}
+    ci = (mc.get("ci") or {}).get("avg_R_net")
+    if isinstance(ci, list) and len(ci) == 2 and _f(ci[0]) is not None:
+        return _f(ci[0]), "the lower end of the time machine's 90%% interval on net average R (%+.3f)" % ci[0]
+    if _f(mc.get("avg_R_net")) is not None:
+        return _f(mc["avg_R_net"]), "the time machine's net average R (%+.3f)" % _f(mc["avg_R_net"])
+    return None, "the time-machine run has no net average R"
+
+
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None, price_source="yahoo",
-               fo=None, cas_flag=None, broker_inst=None):
+               fo=None, cas_flag=None, broker_inst=None, day=None, evidence=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit  the limit price for a LIMIT order (None = MARKET)
@@ -493,7 +577,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     today  IST date (YYYY-MM-DD); a plan for another day is refused
     price_source  where the fresh price is from: "broker" (broker, live), "yahoo" (free, can lag), "manual"
     fo / cas_flag  the NSE F&O list (a set) and --cas yes|no: the closing-auction (CAS) session rules
-    broker_inst  this symbol's row from a broker instrument-lookup file (e.g. Kite's search_instruments) for TODAY (tick, circuit limits)"""
+    broker_inst  this symbol's row from a broker instrument-lookup file (e.g. Kite's search_instruments) for TODAY (tick, circuit limits)
+    day          day_state(): what today has used of the daily loss limit (adds the "day left" limit)
+    evidence     evidence_r(): (net R, words) from the time-machine run for this plan (adds the "evidence" limit)"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -568,13 +654,29 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     available = max(round(available, 2), 0.0)
 
     limits = []
+    slip = float(c.get("slippage_bps") or 0)
     max_loss = _f(c.get("max_loss_per_trade_inr"))
     if max_loss:
-        n = max_loss_shares(max_loss, ref, stop, product, exchange)
-        at_n = loss_at_stop(n, ref, stop, product, exchange)[0]
+        n = max_loss_shares(max_loss, ref, stop, product, exchange, slip)
+        at_n = loss_at_stop(n, ref, stop, product, exchange, slip)[0]
         limits.append({"name": "max loss", "inr": max_loss, "per": risk, "shares": n,
-                       "how": "%s max loss, %s risk a share + charges (%d -> %s)"
-                              % (money(max_loss), _p(risk), n, money(at_n))})
+                       "how": "%s max loss, %s risk a share + charges%s (%d -> %s)"
+                              % (money(max_loss), _p(risk), (" + %s bps slippage" % _num(slip)) if slip else "",
+                                 n, money(at_n))})
+    daily = _f(c.get("max_daily_loss_inr"))
+    if day and daily:
+        left = round(daily - day["used"], 2)
+        if max_loss is None or left < max_loss - 0.005:
+            n = max_loss_shares(left, ref, stop, product, exchange, slip) if left > 0 else 0
+            limits.append({"name": "day left", "inr": left, "per": risk, "shares": n,
+                           "how": "%s daily limit minus %s used today (%s) = %s"
+                                  % (money(daily), money(day["used"]), day["mode"], money(max(left, 0)))})
+    if evidence and evidence[0] is not None and evidence[0] < 0 and max_loss:
+        pct = float(c.get("negative_evidence_risk_pct") or 0)
+        cut = round(max_loss * pct / 100.0, 2)
+        limits.append({"name": "evidence", "inr": cut, "per": risk,
+                       "shares": max_loss_shares(cut, ref, stop, product, exchange, slip) if cut > 0 else 0,
+                       "how": "%s%% of the max loss: %s is below zero" % (_num(pct), evidence[1])})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
         cap = round(budget * cap_pct / 100.0, 2)
@@ -592,9 +694,18 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     for l in limits:
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
-    loss, ch = loss_at_stop(qty, ref, stop, product, exchange)
+    loss, ch = loss_at_stop(qty, ref, stop, product, exchange, slip)
     refusal = None
-    if qty == 0:
+    mcl = int(c.get("max_consecutive_losses") or 0)
+    if day and mcl and day["streak"] >= mcl:
+        refusal = ("%d losing trades in a row today (your limit is %d): india-risk would block a new entry. "
+                   "No order. Stop for the day." % (day["streak"], mcl))
+    elif qty == 0 and bound[0] == "day left":
+        refusal = ("what is left of today's %s loss limit (%s) does not cover one share at the stop. No order."
+                   % (money(daily), money(max(daily - day["used"], 0))))
+    elif qty == 0 and bound[0] == "evidence":
+        refusal = "the evidence limit leaves less than one share. No order."
+    elif qty == 0:
         if bound[0] == "max loss":
             one = loss_at_stop(1, ref, stop, product, exchange)[0]
             refusal = ("one share loses %s at the stop (entry %s minus stop %s, plus charges), more than your "
@@ -629,6 +740,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_inr": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "charges": ch, "price_loss": round(qty * risk_c / 100.0, 2), "max_loss": loss,
+        "slippage_bps": slip, "day": day, "evidence": list(evidence) if evidence else None,
         "flat_by": flat_by,
         "order_type": "LIMIT" if limit is not None else "MARKET", "refusal": refusal,
     }
@@ -719,9 +831,11 @@ def plan_report(s, order, notes=()):
                  "stamp %s, GST %s; Zerodha's list as of 2026-10, check yours)."
                  % (money(ch["total"]), money(ch["brokerage"]), money(ch["stt"]), money(ch["exchange"]),
                     money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"])))
-    lines.append("Max loss at the stop: %d x %s = %s + %s charges = %s."
+    slip_inr = round(s["max_loss"] - s["price_loss"] - ch["total"], 2)
+    lines.append("Max loss at the stop: %d x %s = %s + %s charges%s = %s."
                  % (s["qty"], _p(s["risk_per_share"]), money(s["price_loss"]), money(ch["total"]),
-                    money(s["max_loss"])))
+                    (" + %s slippage (%s bps)" % (money(slip_inr), _num(s["slippage_bps"]))) if slip_inr > 0.005
+                    else "", money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _p(s["stop"]))
     lines.append("")
     lines.append("Proposed entry (Kite place_order arguments, nothing has been placed):")
@@ -1006,6 +1120,15 @@ def run_plan(a, cfg):
     if a.limit is not None:
         if a.limit == "plan":
             limit = _f((plan or {}).get("entry"))
+        elif a.limit == "max":
+            pe, ps = _f((plan or {}).get("entry")), _f((plan or {}).get("stop"))
+            limit = _f((plan or {}).get("max_entry"))
+            if limit is None and pe and ps:
+                chase = _f(cfg.get("max_chase_r"))
+                chase = DEFAULTS["max_chase_r"] if chase is None else chase
+                limit = round_to_tick(pe + chase * (pe - ps), "down")
+            if limit is None:
+                raise SizeError("--limit max needs the plan's entry and stop (or max_entry from india-entry)")
         else:
             limit = _f(a.limit)
             if limit is None or limit <= 0:
@@ -1063,7 +1186,18 @@ def run_plan(a, cfg):
         elif row:
             notes.append("The broker instrument file is from %s, the plan is for %s: its circuit limits are for one day "
                          "only, so they are not used (NSE tick table instead)." % (kday, pday))
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, price_source, fo, a.cas, kinst)
+    st = read_json(a.state, "broker log") if a.state and os.path.exists(a.state) else None
+    day = day_state(st, today, dict(DEFAULTS, **(cfg or {}))) if st else None
+    if day and (day["used"] or day["trades"]):
+        notes.append("Today so far (india-broker's log): %d closed trade%s, realized %s, %s used of the daily limit "
+                     "(%s)." % (day["trades"], "" if day["trades"] == 1 else "s", money(day["realized"]),
+                                money(day["used"]), day["mode"]))
+    ev = None
+    if a.evidence and os.path.exists(a.evidence):
+        ev = evidence_r(read_json(a.evidence, "time machine run"), plan)
+        if ev[0] is not None:
+            notes.append("Evidence: %s." % ev[1])
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, price_source, fo, a.cas, kinst, day, ev)
     order = entry_order(s)
     if order and a.write:
         src = "trader-in/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
@@ -1107,7 +1241,12 @@ def main(argv=None):
     ap.add_argument("--config", default="trader-in/config.json", help="rules (default trader-in/config.json)")
     ap.add_argument("--budget", type=float, help="override the budget in the config (rupees)")
     ap.add_argument("--limit", nargs="?", const="plan", metavar="PRICE",
-                    help="a LIMIT order instead of MARKET, at the plan's entry or at PRICE")
+                    help="a LIMIT order instead of MARKET, at the plan's entry, at PRICE, or \"max\": the most "
+                         "you will pay (the plan's max_entry, else entry + max_chase_r x risk)")
+    ap.add_argument("--state", default="trader-in/state/broker.json",
+                    help="india-broker's log: what today has used of the daily loss limit")
+    ap.add_argument("--evidence", default="trader-in/timemachine.json",
+                    help="the time-machine run for this plan: a negative one cuts the max loss")
     ap.add_argument("--prices", help="prices JSON (default trader-in/prices.json if it exists)")
     ap.add_argument("--portfolio", default="trader-in/portfolio.json",
                     help="your account; its cash caps the size if it exists")

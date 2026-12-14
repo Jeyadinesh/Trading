@@ -60,7 +60,29 @@ What blocks an entry (on top):
                 max_daily_loss_inr (win or lose, each counts in full)
   trades        max_trades_per_day entries already placed today
   window        before no_entries_before or after no_entries_after (IST), or the market
-                is closed (weekend, NSE holiday, outside 09:15 to 15:30)
+                is closed (weekend, NSE holiday, outside 09:15 to 15:30), or a year with no NSE
+                holiday list (a holiday would look like a trading day) unless
+                "allow_unverified_calendar": true
+  realized      today's realized loss (closed trades from the broker log's fills, net of charges)
+                has reached max_daily_loss_inr. With "daily_loss_mode": "realized" the daily loss
+                check counts the realized loss plus the max loss of positions still open, so a
+                winning trade no longer uses up the day
+  streak        max_consecutive_losses losing trades in a row today
+  cooldown      within cooldown_after_loss_min minutes of a losing trade
+  re-entry      a symbol that already lost today ("no_reentry_after_stop": true)
+  reconcile     LIVE only ("require_reconcile_live", default true): no reconcile from today
+                (india-broker ticket.py reconcile, on saved get_positions / get_orders), an old
+                one, or one that found a problem: an exit leg left open on a flat position (it
+                could sell shares you no longer hold and open a short), or shares the pack does
+                not know about
+  event         results or a board meeting today for an MIS entry ("block_on_results_day"), or
+                a surveillance / ban flag (asm, gsm, fo_ban), from trader-in/events.json
+  evidence      "require_evidence": true and no matching time-machine run for this plan, or
+                its net average R (the lower end of its interval when there is one) under
+                min_evidence_r. Without require_evidence a negative run is a warning
+
+Slippage: "slippage_bps" (default 0) adds that many basis points of the price on the way in
+and on the way out to the loss at the stop, so the max loss is not a best case.
 
 Exit code 0 when every order passes, 1 when any order is blocked.
 The verdicts go to trader-in/state/risk.json with a fingerprint of each order,
@@ -85,7 +107,15 @@ DEFAULTS = {
     "product": "MIS", "exchange": "NSE", "broker": "zerodha",
     "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
     "cas_symbols_extra": [], "non_cas_symbols": [],
+    # enhancements: off (or the old behaviour) unless the config says otherwise; config.example.json turns
+    # the safety ones on
+    "daily_loss_mode": "committed", "max_consecutive_losses": None, "cooldown_after_loss_min": None,
+    "no_reentry_after_stop": False, "slippage_bps": 0, "require_reconcile_live": True,
+    "reconcile_max_age_min": 30, "block_on_results_day": True, "event_lookahead_days": 3,
+    "require_evidence": False, "min_evidence_r": 0.0, "allow_unverified_calendar": False,
 }
+EVENT_BLOCK_TYPES = {"asm", "gsm", "fo_ban", "surveillance", "suspended"}
+RESULT_TYPES = {"results", "board_meeting"}
 # Kite place_order parameters (github.com/zerodha/kite-mcp-server, mcp/post_tools.go, checked 2026-10-23)
 KITE_FIELDS = ("variety", "exchange", "tradingsymbol", "transaction_type", "quantity", "product",
                "order_type", "price", "validity", "validity_ttl", "disclosed_quantity", "trigger_price",
@@ -228,7 +258,8 @@ def window_check(now_ist, c, holidays=None):
     years = set(CALENDAR_YEARS)
     if holidays:
         years |= {int(k[:4]) for k in holidays}
-    if d.year not in years:
+    unverified = d.year not in years
+    if unverified:
         warns.append("the built-in holiday list covers %s only and %d is not published in it: fetch NSE's "
                      "list (india-alerts caches trader-in/holidays.json)" % (", ".join(map(str, sorted(years))),
                                                                               d.year))
@@ -241,6 +272,10 @@ def window_check(now_ist, c, holidays=None):
     if t < OPEN or now_ist.time() >= CLOSE:
         return ["window: the market is closed (%s IST; the normal session is %s to %s)"
                 % (stamp, OPEN.strftime("%H:%M"), CLOSE.strftime("%H:%M"))], warns
+    if unverified and not c.get("allow_unverified_calendar"):
+        return ["window: there is no NSE holiday list for %d, so %s may be a holiday: refresh it "
+                "(alerts.py clock --refresh) or set \"allow_unverified_calendar\": true once you have checked "
+                "nseindia.com" % (d.year, d.isoformat())], warns
     if before is not None and t < before:
         return ["window: no new entries before %s IST (it is %s)" % (before.strftime("%H:%M"),
                                                                     t.strftime("%H:%M"))], warns
@@ -613,6 +648,85 @@ def placed_today(state, today):
     return [r for r in (state or {}).get("orders", []) if r.get("status") == "placed" and rec_day(r) == today]
 
 
+def _ist_of(stamp):
+    """A log stamp ("2026-10-19T12:05:00+05:30", or ...Z) -> naive IST, or None."""
+    t = parse_utc(stamp)
+    return to_ist(t) if t else None
+
+
+def round_trips(state, today):
+    """Today's closed trades from the fills in india-broker's log (status "filled", paper or live), matched
+    oldest lot first per symbol. -> (trades, open_qty). Each trade: symbol, qty, buy, sell, at (the sell's
+    stamp), gross, charges (an MIS round trip at those prices) and net, in rupees."""
+    lots, trades = {}, []
+    for r in (state or {}).get("orders", []):
+        if r.get("status") != "filled" or rec_day(r) != today:
+            continue
+        sym, side = str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()
+        qty, px = _f(r.get("qty")) or 0.0, _f(r.get("price"))
+        if not sym or qty <= 0 or px is None:
+            continue
+        book = lots.setdefault(sym, [])
+        if side == "buy":
+            book.append([qty, px])
+            continue
+        left = qty
+        while left > 1e-9 and book:
+            take, bpx = min(left, book[0][0]), book[0][1]
+            ch = charges(take * bpx, take * px, "MIS", "NSE")["total"]
+            gross = round(take * (px - bpx), 2)
+            trades.append({"symbol": sym, "qty": take, "buy": bpx, "sell": px, "at": r.get("at"),
+                           "gross": gross, "charges": ch, "net": round(gross - ch, 2)})
+            book[0][0] -= take
+            left -= take
+            if book[0][0] <= 1e-9:
+                book.pop(0)
+    open_qty = {k: sum(l[0] for l in b) for k, b in lots.items() if b}
+    return trades, open_qty
+
+
+def losing_streak(trades):
+    n = 0
+    for t in reversed(trades):
+        if t["net"] < 0:
+            n += 1
+        else:
+            break
+    return n
+
+
+def load_events(doc):
+    """trader-in/events.json ({"events": [...]} or a list) -> [{symbol, date, type, ...}] (india-analyst writes
+    results and board meetings; any tool or the user can add asm / gsm / fo_ban rows)."""
+    rows = doc.get("events") if isinstance(doc, dict) else doc
+    out = []
+    for r in rows or []:
+        if isinstance(r, dict) and r.get("symbol") and r.get("type"):
+            out.append(dict(r, symbol=str(r["symbol"]).upper(), type=str(r["type"]).lower()))
+    return out
+
+
+def evidence_for(doc, plan, sym):
+    """The time-machine run (trader-in/timemachine.json) that matches this plan: same symbol, date, entry, stop
+    and target. -> (net R to judge, words) or (None, why not)."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("plan"), dict):
+        return None, "no time-machine run (trader-in/timemachine.json)"
+    tp = doc["plan"]
+    same = str(tp.get("symbol", "")).upper() == sym and all(
+        _f(tp.get(k)) is not None and _f(plan.get(k)) is not None and abs(_f(tp[k]) - _f(plan[k])) < PAISA
+        for k in ("entry", "stop", "target"))
+    if not same or (plan.get("date") and tp.get("date") and str(plan["date"]) != str(tp["date"])):
+        return None, "the time-machine run is for a different plan (%s %s, entry %s)" % (
+            tp.get("symbol"), tp.get("date"), tp.get("entry"))
+    mc = doc.get("mc") or {}
+    ci = (mc.get("ci") or {}).get("avg_R_net")
+    if isinstance(ci, list) and len(ci) == 2 and _f(ci[0]) is not None:
+        return _f(ci[0]), "the lower end of its 90%% interval on net average R (%+.3f to %+.3f)" % (ci[0], ci[1])
+    if _f(mc.get("avg_R_net")) is not None:
+        return _f(mc["avg_R_net"]), "its net average R %+.3f" % _f(mc["avg_R_net"])
+    return None, "the time-machine run has no net average R"
+
+
 # ---------------------------------------------------------------- the check
 
 def kind_guess(order, acct, sym, q):
@@ -626,7 +740,7 @@ def kind_guess(order, acct, sym, q):
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
           sec_list=None, prev_close=None, holidays=None, broker_ltp=None, broker_inst=None, broker_day=None,
-          fo=None, cas_flag=None, price_sources=None):
+          fo=None, cas_flag=None, price_sources=None, events=None, reconcile=None, evidence=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its IST date is "today"
@@ -638,7 +752,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     broker_inst    {"NSE:SYM": {tick, lower, upper}} from a broker instrument lookup (e.g. Kite's search_instruments) for broker_day (used only when
                  broker_day is today: the circuit limits are for one day)
     fo, cas_flag the NSE F&O list (set) and --cas yes|no: closing-auction (CAS) session rules per symbol
-    price_sources {SYM: "broker" | "yahoo"} for the prices in prices.json (default yahoo)"""
+    price_sources {SYM: "broker" | "yahoo"} for the prices in prices.json (default yahoo)
+    events       [{symbol, date, type}] from trader-in/events.json (results, board_meeting, asm, gsm, fo_ban)
+    reconcile    india-broker's trader-in/state/reconcile.json (live entries need one from today, clean)
+    evidence     india-timemachine's trader-in/timemachine.json (the run for this plan)"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
@@ -660,6 +777,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         else:
             loss_today += ml
     placed_keys = {(str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()) for r in done_today}
+    trades, open_qty = round_trips(state, today)
+    realized = round(sum(t["net"] for t in trades), 2)
+    closed_syms = {t["symbol"] for t in trades}
+    open_risk = sum(_f(r.get("max_loss")) or 0.0 for r in entries_today
+                    if open_qty.get(str(r.get("symbol", "")).upper(), 0) > 0
+                    or str(r.get("symbol", "")).upper() not in closed_syms)
+    realized_mode = str(c.get("daily_loss_mode") or "committed").lower() == "realized"
+    day_used = (max(0.0, -realized) + open_risk) if realized_mode else loss_today
+    losers = [t for t in trades if t["net"] < 0]
+    streak = losing_streak(trades)
+    events = load_events(events)
     win_reasons, win_warns = window_check(now_ist, c, holidays)
     open_day = trading_day(now_ist.date(), dict(NSE_HOLIDAYS, **(holidays or {})))[0]
     hm_now = now_ist.strftime("%H:%M")
@@ -982,7 +1110,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     shares = q or 0
                     buy_v, sell_v = (shares * ref, shares * stop) if long else (shares * stop, shares * ref)
                     ch = charges(buy_v, sell_v, product or "MIS", exch or "NSE")
-                    max_loss = round(shares * risk_c / 100.0 + ch["total"], 2)
+                    slip = shares * (ref + stop) * float(c.get("slippage_bps") or 0) / 10000.0
+                    max_loss = round(shares * risk_c / 100.0 + ch["total"] + slip, 2)
+                    if slip:
+                        info.append("slippage allowance %s (%s bps in and out) is in the max loss"
+                                    % (money(slip), _num(c["slippage_bps"])))
                     cap = _f(c.get("max_loss_per_trade_inr"))
                     if cap and max_loss > cap + PAISA:
                         later.append("loss: %s shares x %s risk a share = %s + %s charges = %s at the stop, over "
@@ -1003,12 +1135,76 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                         later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
                                      % _num(min_rr))
             daily = _f(c.get("max_daily_loss_inr"))
-            if daily and max_loss is not None:
-                used = loss_today + batch_loss
+            if daily and realized <= -daily + PAISA:
+                later.append("realized: you have lost %s today on closed trades (net of charges), your daily loss "
+                             "limit is %s: no new entries today" % (money(-realized), money(daily)))
+            elif daily and max_loss is not None:
+                used = day_used + batch_loss
+                what = ("realized loss %s plus %s at risk in open positions" % (money(max(0.0, -realized)),
+                                                                             money(open_risk))
+                        if realized_mode else "%s already at risk today" % money(loss_today))
                 if used + max_loss > daily + PAISA:
-                    later.append("daily loss: %s already at risk today plus %s for this one = %s, over your %s "
-                                 "daily loss limit" % (money(used), money(max_loss), money(used + max_loss),
-                                                       money(daily)))
+                    later.append("daily loss: %s plus %s for this one = %s, over your %s daily loss limit"
+                                 % (what, money(max_loss), money(used + max_loss), money(daily)))
+            mcl = int(c.get("max_consecutive_losses") or 0)
+            if mcl and streak >= mcl:
+                later.append("streak: %d losing trades in a row today (your limit is %d): stop for the day"
+                             % (streak, mcl))
+            cool = _f(c.get("cooldown_after_loss_min"))
+            if cool and losers:
+                last_at = _ist_of(losers[-1].get("at"))
+                if last_at and now_ist < last_at + datetime.timedelta(minutes=cool):
+                    later.append("cooldown: your last trade (%s) lost %s at %s; wait until %s IST (%s minutes)"
+                                 % (losers[-1]["symbol"], money(-losers[-1]["net"]), last_at.strftime("%H:%M"),
+                                    (last_at + datetime.timedelta(minutes=cool)).strftime("%H:%M"), _num(cool)))
+            if c.get("no_reentry_after_stop") and long and sym in {t["symbol"] for t in losers}:
+                later.append("re-entry: %s already lost today; no second try in the same stock "
+                             "(\"no_reentry_after_stop\": true)" % sym)
+            if not c.get("paper", True) and c.get("require_reconcile_live", True):
+                rc = reconcile if isinstance(reconcile, dict) else None
+                at_ist = _ist_of(rc.get("at")) if rc else None
+                max_age = _f(c.get("reconcile_max_age_min")) or 30
+                if not rc or str(rc.get("date")) != today:
+                    later.append("reconcile: a LIVE entry needs today's broker check: save Kite's get_positions and "
+                                 "get_orders, then india-broker ticket.py reconcile")
+                elif at_ist and (now_ist - at_ist).total_seconds() > max_age * 60:
+                    later.append("reconcile: the last broker check was at %s IST, over %s minutes ago: run "
+                                 "ticket.py reconcile again" % (at_ist.strftime("%H:%M"), _num(max_age)))
+                elif rc.get("problems"):
+                    later.append("reconcile: " + "; ".join(str(x) for x in rc["problems"]))
+            for ev in events:
+                if ev["symbol"] != sym:
+                    continue
+                ev_day = str(ev.get("date") or "")
+                if ev["type"] in EVENT_BLOCK_TYPES and (not ev_day or ev_day == today):
+                    later.append("event: %s is flagged %s%s" % (sym, ev["type"].upper(),
+                                                              (" (%s)" % ev["note"]) if ev.get("note") else ""))
+                elif ev["type"] in RESULT_TYPES and ev_day == today:
+                    what = "results" if ev["type"] == "results" else "a board meeting"
+                    if product == "MIS" and c.get("block_on_results_day", True):
+                        later.append("event: %s has %s today%s: prices can jump past any stop" % (
+                            sym, what, (" (%s)" % ev["time"]) if ev.get("time") else ""))
+                    else:
+                        warns.append("%s has %s today: a stop does not protect against a gap" % (sym, what))
+                elif ev["type"] in RESULT_TYPES and ev_day > today and product == "CNC":
+                    try:
+                        days = (datetime.date.fromisoformat(ev_day) - datetime.date.fromisoformat(today)).days
+                    except ValueError:
+                        days = None
+                    if days is not None and days <= int(c.get("event_lookahead_days") or 0):
+                        warns.append("%s has %s on %s, inside a CNC hold: the stock can open past your stop"
+                                     % (sym, "results" if ev["type"] == "results" else "a board meeting", ev_day))
+            if long and plan:
+                ev_r, ev_why = evidence_for(evidence, plan, sym)
+                floor = _f(c.get("min_evidence_r")) or 0.0
+                if c.get("require_evidence"):
+                    if ev_r is None:
+                        later.append("evidence: %s; run india-timemachine on this plan first (\"require_evidence\": "
+                                     "true)" % ev_why)
+                    elif ev_r < floor - 1e-9:
+                        later.append("evidence: %s is under your minimum %+.2fR" % (ev_why, floor))
+                elif ev_r is not None and ev_r < 0:
+                    warns.append("time machine: %s is negative for this plan" % ev_why)
             cap_t = int(c.get("max_trades_per_day") or 0)
             if cap_t and len(entries_today) + batch_entries >= cap_t:
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
@@ -1028,9 +1224,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if upper:
                 info.append("circuit %s to %s (%s)" % (_p(lower or 0), _p(upper), circuit_src))
             if daily or cap_t:
-                info.append("today before this: %d of %s trades, %s of %s daily loss"
+                info.append("today before this: %d of %s trades, %s of %s daily loss%s"
                             % (len(entries_today) + batch_entries, cap_t or "unlimited",
-                               money(loss_today + batch_loss), money(daily) if daily else "no limit on"))
+                               money(day_used + batch_loss), money(daily) if daily else "no limit on",
+                               (" (realized %s on %d closed trade%s)" % (money(realized), len(trades),
+                                                                       "" if len(trades) == 1 else "s"))
+                               if trades else ""))
 
         # duplicates and the daily order limit
         key = (sym, side)
@@ -1094,7 +1293,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "warnings": top_warn,
         "cash_after": round(acct["cash"], 2),
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
-                  "loss_at_risk": round(loss_today, 2)},
+                  "loss_at_risk": round(loss_today, 2), "realized": realized, "closed_trades": len(trades),
+                  "open_risk": round(open_risk, 2), "losing_streak": streak},
     }
 
 
@@ -1173,6 +1373,12 @@ def main(argv=None):
     ap.add_argument("--cas", choices=["yes", "no"], help="override: is this a closing-auction (F&O) stock?")
     ap.add_argument("--now", help="pretend it is this IST time, e.g. \"2026-10-19 09:50\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in IST)")
+    ap.add_argument("--events", default="trader-in/events.json",
+                    help="results, board meetings and surveillance flags (india-analyst --events writes it)")
+    ap.add_argument("--reconcile", default="trader-in/state/reconcile.json",
+                    help="india-broker's broker check (ticket.py reconcile): live entries need a clean one from today")
+    ap.add_argument("--evidence", default="trader-in/timemachine.json",
+                    help="india-timemachine's run (run --write) for the evidence check")
     ap.add_argument("--out", default="trader-in/state/risk.json", help="where the verdicts are recorded")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
     ap.add_argument("--json", action="store_true")
@@ -1210,7 +1416,10 @@ def main(argv=None):
         sec = load_sec_list(a.sec_list) if a.sec_list and os.path.exists(a.sec_list) else None
         hol = load_holidays(read_json(a.holidays, "holidays", required=False))
         res = check(orders, cfg, portfolio, prices, state, a.today, now, times, sec, prev, hol,
-                    broker_ltp=broker, broker_inst=binst, broker_day=bday, fo=fo, cas_flag=a.cas, price_sources=srcs)
+                    broker_ltp=broker, broker_inst=binst, broker_day=bday, fo=fo, cas_flag=a.cas, price_sources=srcs,
+                    events=read_json(a.events, "events", required=False),
+                    reconcile=read_json(a.reconcile, "broker reconcile", required=False),
+                    evidence=read_json(a.evidence, "time machine run", required=False))
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

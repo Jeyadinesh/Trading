@@ -127,3 +127,57 @@ class Repo(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DriftGuard(unittest.TestCase):
+    """Each skill installs on its own, so the calendar, the session rules, the tick table and the charges are
+    copied into each script. These tests fail the moment one copy is edited and the others are not."""
+
+    @classmethod
+    def setUpClass(cls):
+        from _load import load
+        cls.mods = {name: load(folder, name) for folder, name in (
+            ("india-alerts", "alerts"), ("india-broker", "ticket"), ("india-budget", "size"),
+            ("india-entry", "entry"), ("india-exit", "exit"), ("india-risk", "check"),
+            ("india-scanner", "scan"), ("india-timemachine", "timemachine"), ("india-insiders", "insiders"))}
+
+    def test_the_2026_holiday_lists_agree(self):
+        m = self.mods
+        tables = {"alerts": m["alerts"].NSE_HOLIDAYS_2026, "entry": m["entry"].NSE_HOLIDAYS,
+                  "exit": m["exit"].NSE_HOLIDAYS, "risk": m["risk" if "risk" in m else "check"].NSE_HOLIDAYS,
+                  "scan": m["scan"].NSE_HOLIDAYS, "timemachine": m["timemachine"].NSE_HOLIDAYS_2026,
+                  "insiders": m["insiders"].HOLIDAYS_2026}
+        days = {k: sorted(d for d in v if str(d).startswith("2026")) for k, v in tables.items()}
+        want = days["alerts"]
+        self.assertGreaterEqual(len(want), 15)
+        for k, v in days.items():
+            self.assertEqual(v, want, "%s's 2026 NSE holiday list differs from india-alerts'" % k)
+
+    def test_the_session_rules_agree(self):
+        import datetime
+        keys = ("close", "square_off", "flat_by_default")
+        cases = [(c, datetime.date(*d)) for c in (True, False, None) for d in ((2026, 7, 31), (2026, 10, 19))]
+        ref = self.mods["alerts"].session_rules
+        for name in ("ticket", "size", "entry", "exit", "check", "scan", "timemachine"):
+            fn = self.mods[name].session_rules
+            for cas, day in cases:
+                a, b = ref(cas, day), fn(cas, day)
+                for k in keys:
+                    if k in a and k in b:
+                        self.assertEqual(str(a[k]), str(b[k]), "%s session_rules(%s, %s)[%s]" % (name, cas, day, k))
+
+    def test_the_tick_tables_agree(self):
+        prices = [0.5, 120, 249.99, 250, 999.95, 1000, 4999, 5000, 9999.5, 10000, 19999, 20000, 85000]
+        ref = [float(self.mods["exit"].tick_size(p)) for p in prices]
+        for name in ("alerts", "ticket", "size", "entry", "check", "scan", "timemachine"):
+            got = [float(self.mods[name].tick_size(p)) for p in prices]
+            self.assertEqual(got, ref, "%s's tick table differs from india-exit's" % name)
+
+    def test_the_charges_agree(self):
+        cases = [(36834.0, 36459.0, "MIS", "NSE"), (36834.0, 37209.0, "MIS", "BSE"), (500000.0, 510000.0, "CNC", "NSE"),
+                 (1000.0, 990.0, "MIS", "NSE")]
+        for case in cases:
+            want = self.mods["size"].charges(*case)["total"]
+            self.assertAlmostEqual(self.mods["check"].charges(*case)["total"], want, places=2, msg=str(case))
+            self.assertAlmostEqual(self.mods["timemachine"].charges(*case)["total"], want, places=2, msg=str(case))
+            self.assertAlmostEqual(self.mods["ticket"]._charges(*case), want, places=2, msg=str(case))

@@ -814,3 +814,62 @@ class SkillDoc(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BreakQuality(unittest.TestCase):
+    """Break quality, the session VWAP, max_entry and STALE."""
+
+    def test_quality_and_max_entry_on_the_example(self):
+        r = at("2026-10-19 09:50", max_chase_pct=0.2)
+        q = r["trigger"]["quality"]
+        self.assertEqual((q["close_through_pct"], q["weak"]), (0.36, False))
+        self.assertTrue(q["close_in_bar"] > 0.9 and q["above_vwap"])
+        self.assertEqual(r["trigger"]["max_entry"], 1230.2)          # 1227.80 x 1.002 = 1230.26, down to 0.10
+        self.assertNotIn("stale", r)
+        self.assertNotIn("max_entry", at("2026-10-19 09:50")["trigger"])   # the pure function: only when asked
+
+    def test_weak_break(self):
+        self.assertTrue(entry.break_quality({"h": 101.0, "l": 99.0, "c": 100.05}, 100.0, None)["weak"])
+        self.assertEqual(entry.floor_tick(1230.26), 1230.2)
+        self.assertEqual(entry.floor_tick(199.999), 199.99)
+
+    def test_stale_when_the_price_ran_away(self):
+        r = at("2026-10-19 09:50", max_chase_pct=0.2)
+        r["ltp"] = 1232.0
+        entry.stale_check(r)
+        self.assertEqual(r["stale"]["max_entry"], 1230.2)
+        lines = "\n".join(entry.describe(r))
+        self.assertIn("STALE: the last price ₹1,232.00 is past the max entry ₹1,230.20", lines)
+        self.assertNotIn("This is the moment to get in", lines)
+
+    def test_require_vwap_skips_a_close_under_it(self):
+        d = copy.deepcopy(_DOC)
+        res = d["chart"]["result"][0]
+        q = res["indicators"]["quote"][0]
+        i = res["timestamp"].index(OPEN_TS + 4 * 300)                # the 09:35 bar: a huge-volume spike and fade
+        q["high"][i], q["low"][i], q["close"][i], q["volume"][i] = 1300.0, 1215.0, 1220.0, 10 ** 9
+        self.assertEqual(at("2026-10-19 09:50", d)["status"], "triggered")
+        r = at("2026-10-19 09:50", d, require_vwap=True)
+        self.assertEqual(r["status"], "waiting")
+        self.assertIn("under the session VWAP", r["reason"])
+
+    def test_cli_writes_max_entry_and_stale(self):
+        d = tempfile.mkdtemp()
+        cwd = os.getcwd()
+        os.chdir(d)
+        try:
+            code, text, _ = run(["check", "RELIANCE", "--offline", REL, "--now", "2026-10-19 09:50", "--write",
+                                 "--price", "RELIANCE=1232", "--cas", "yes"])
+            self.assertEqual(code, 0)
+            self.assertIn("Break quality: closed 0.36 % through", text)
+            with open(os.path.join("trader-in", "entry.json"), encoding="utf-8") as fh:
+                e = json.load(fh)
+            self.assertEqual((e["max_entry"], e["stale"]), (1230.2, True))
+            exitp = load("india-exit", "exit")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                exitp.main(["plan", "--now", "2026-10-19 09:51", "--no-fetch", "--cas", "yes", "--band", "none"])
+            self.assertIn("STALE", out.getvalue(), err.getvalue())
+        finally:
+            os.chdir(cwd)
+            shutil.rmtree(d)

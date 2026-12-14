@@ -224,3 +224,29 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Events(unittest.TestCase):
+    def test_rows_and_merge_for_risk(self):
+        with open(os.path.join(DIR, "events-HDFCBANK.json")) as fh:
+            ev = json.load(fh)
+        rows = results.event_rows("HDFCBANK", ev, datetime.date(2026, 10, 10))
+        self.assertEqual([(r["date"], r["type"]) for r in rows], [("2026-10-17", "results")])
+        rows = results.event_rows("HDFCBANK", ev, datetime.date(2026, 4, 1))
+        self.assertIn(("2026-04-18", "board_meeting"), [(r["date"], r["type"]) for r in rows])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "trader-in", "events.json")
+            os.makedirs(os.path.dirname(path))
+            mine = {"symbol": "ZEEL", "date": "2026-10-12", "type": "asm", "note": "added by hand"}
+            with open(path, "w") as fh:
+                json.dump({"events": [mine, {"symbol": "HDFCBANK", "date": "2026-10-01", "type": "results",
+                                             "added_by": "india-analyst"}]}, fh)
+            code, out, err = run(["HDFCBANK", "--offline", DIR, "--today", "2026-10-10", "--events", path])
+            self.assertEqual(code, 0, err)
+            self.assertIn("wrote %s (1 upcoming for HDFCBANK" % path, out)
+            with open(path) as fh:
+                doc = json.load(fh)
+            self.assertEqual([(r["symbol"], r["type"]) for r in doc["events"]],
+                             [("ZEEL", "asm"), ("HDFCBANK", "results")])
+            risk = load("india-risk", "check")
+            self.assertEqual(len(risk.load_events(doc)), 2)

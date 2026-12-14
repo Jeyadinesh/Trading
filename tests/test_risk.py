@@ -195,6 +195,10 @@ class DayTradeChecks(unittest.TestCase):
         three = {"orders": [placed("TCS"), placed("INFY"), placed("SBIN")]}
         why = reasons(check.check([rel()], cfg(), state=three, now=at(NOW), sec_list=SEC))
         self.assertIn("trades: 3 entries placed today", why)
+        # config.example.json counts the day in "realized" mode: realized loss + the risk still open
+        self.assertIn("daily loss: realized loss ₹0 plus ₹1,241.46 at risk in open positions plus ₹413.82 for this "
+                      "one = ₹1,655.28", why)
+        why = reasons(check.check([rel()], cfg(daily_loss_mode="committed"), state=three, now=at(NOW), sec_list=SEC))
         self.assertIn("daily loss: ₹1,241.46 already at risk today plus ₹413.82 for this one = ₹1,655.28", why)
         yesterday = {"orders": [placed(s, day="2026-10-16") for s in ("TCS", "INFY", "SBIN")]}
         self.assertEqual(verdicts(check.check([rel()], cfg(), state=yesterday, now=at(NOW), sec_list=SEC)), ["PASS"])
@@ -451,3 +455,111 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def fill(sym, side, qty, price, at_hm, day=TODAY):
+    return {"symbol": sym, "side": side, "status": "filled", "qty": qty, "price": price, "date": day,
+            "at": "%sT%s:00+05:30" % (day, at_hm)}
+
+
+class Enhancements(unittest.TestCase):
+    """Realized daily loss, losing streaks, cooldown, no re-entry, the live reconcile gate, events, evidence,
+    slippage and the unknown-year calendar."""
+
+    def test_round_trips_and_realized_loss_from_fills(self):
+        st = {"orders": [placed("TCS"), fill("TCS", "buy", 10, 2500.0, "09:55"), fill("TCS", "sell", 10, 2460.0, "10:20")]}
+        trades, open_qty = check.round_trips(st, TODAY)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(trades[0]["gross"], -400.0)
+        self.assertLess(trades[0]["net"], -400.0)                   # charges make it worse
+        self.assertEqual(open_qty, {})
+
+    def test_a_winner_no_longer_uses_up_the_day_in_realized_mode(self):
+        won = {"orders": [placed("TCS"), fill("TCS", "buy", 10, 2500.0, "09:55"), fill("TCS", "sell", 10, 2560.0, "10:05"),
+                          placed("INFY"), fill("INFY", "buy", 10, 1500.0, "09:56"), fill("INFY", "sell", 10, 1530.0, "10:06"),
+                          placed("SBIN"), fill("SBIN", "buy", 10, 800.0, "09:57"), fill("SBIN", "sell", 10, 815.0, "10:07")]}
+        res = check.check([rel()], cfg(max_trades_per_day=10), state=won, now=at("2026-10-19 10:30"), sec_list=SEC)
+        self.assertEqual(verdicts(res), ["PASS"])
+        self.assertGreater(res["today"]["realized"], 0)
+        res = check.check([rel()], cfg(max_trades_per_day=10, daily_loss_mode="committed"), state=won,
+                          now=at("2026-10-19 10:30"), sec_list=SEC)
+        self.assertIn("daily loss", reasons(res))                   # the old mode counts all three in full
+
+    def test_realized_loss_at_the_limit_stops_the_day(self):
+        lost = {"orders": [placed("TCS", max_loss=2000), fill("TCS", "buy", 100, 2500.0, "09:55"),
+                           fill("TCS", "sell", 100, 2484.0, "10:05")]}
+        why = reasons(check.check([rel()], cfg(max_consecutive_losses=0, cooldown_after_loss_min=0), state=lost,
+                                  now=at("2026-10-19 11:30"), sec_list=SEC))
+        self.assertIn("realized: you have lost", why)
+
+    def test_streak_cooldown_and_no_reentry(self):
+        two = {"orders": [placed("TCS"), fill("TCS", "buy", 10, 2500.0, "09:55"), fill("TCS", "sell", 10, 2490.0, "10:05"),
+                          placed("INFY"), fill("INFY", "buy", 10, 1500.0, "10:06"), fill("INFY", "sell", 10, 1495.0, "10:15")]}
+        why = reasons(check.check([rel()], cfg(), state=two, now=at("2026-10-19 10:20"), sec_list=SEC))
+        self.assertIn("streak: 2 losing trades in a row today", why)
+        self.assertIn("cooldown: your last trade (INFY) lost", why)
+        self.assertIn("until 10:30 IST", why)
+        one = {"orders": [placed("RELIANCE"), fill("RELIANCE", "buy", 30, 1227.8, "09:50"),
+                          fill("RELIANCE", "sell", 30, 1215.3, "10:05")]}
+        res = check.check([rel()], cfg(), state=one, now=at("2026-10-19 11:00"), sec_list=SEC)
+        self.assertIn("re-entry: RELIANCE already lost today", reasons(res))
+        self.assertNotIn("cooldown", reasons(res))                  # 15 minutes are over
+        self.assertNotIn("re-entry", reasons(check.check([rel()], cfg(no_reentry_after_stop=False), state=one,
+                                                         now=at("2026-10-19 11:00"), sec_list=SEC)))
+
+    def test_live_entries_need_a_clean_reconcile_from_today(self):
+        live = cfg(paper=False)
+        why = reasons(check.check([rel()], live, now=at(NOW), sec_list=SEC))
+        self.assertIn("reconcile: a LIVE entry needs today's broker check", why)
+        ok = {"date": TODAY, "at": TODAY + "T09:45:00+05:30", "problems": []}
+        self.assertEqual(verdicts(check.check([rel()], live, now=at(NOW), sec_list=SEC, reconcile=ok)), ["PASS"])
+        old = dict(ok, at=TODAY + "T09:00:00+05:30")
+        self.assertIn("over 30 minutes ago", reasons(check.check([rel()], live, now=at(NOW), sec_list=SEC,
+                                                                 reconcile=old)))
+        bad = dict(ok, problems=["orphan: SL-M MIS SELL 30 TCS is still working but you hold 0"])
+        self.assertIn("reconcile: orphan", reasons(check.check([rel()], live, now=at(NOW), sec_list=SEC,
+                                                               reconcile=bad)))
+        self.assertEqual(verdicts(check.check([rel()], cfg(), now=at(NOW), sec_list=SEC)), ["PASS"])   # paper
+
+    def test_results_day_and_surveillance_events(self):
+        ev = {"events": [{"symbol": "RELIANCE", "date": TODAY, "type": "results", "time": "after market"}]}
+        self.assertIn("event: RELIANCE has results today", reasons(check.check([rel()], cfg(), now=at(NOW),
+                                                                              sec_list=SEC, events=ev)))
+        self.assertEqual(verdicts(check.check([rel()], cfg(block_on_results_day=False), now=at(NOW), sec_list=SEC,
+                                              events=ev)), ["PASS"])
+        asm = [{"symbol": "RELIANCE", "type": "asm", "note": "stage 1"}]
+        self.assertIn("event: RELIANCE is flagged ASM (stage 1)", reasons(check.check([rel()], cfg(), now=at(NOW),
+                                                                                    sec_list=SEC, events=asm)))
+        other = [{"symbol": "TCS", "date": TODAY, "type": "results"}]
+        self.assertEqual(verdicts(check.check([rel()], cfg(), now=at(NOW), sec_list=SEC, events=other)), ["PASS"])
+
+    def test_evidence_gate(self):
+        o = rel()
+        p = o["plan"]
+        tm = {"plan": {"symbol": "RELIANCE", "date": p.get("date", TODAY), "entry": p["entry"], "stop": p["stop"],
+                       "target": p["target"]}, "mc": {"avg_R_net": -0.058, "ci": {"avg_R_net": [-0.21, 0.09]}}}
+        res = check.check([o], cfg(), now=at(NOW), sec_list=SEC, evidence=tm)
+        self.assertEqual(verdicts(res), ["PASS"])
+        self.assertIn("time machine: the lower end of its 90% interval", warnings(res))
+        self.assertIn("is negative for this plan", warnings(res))
+        why = reasons(check.check([o], cfg(require_evidence=True), now=at(NOW), sec_list=SEC, evidence=tm))
+        self.assertIn("evidence: the lower end of its 90% interval", why)
+        why = reasons(check.check([o], cfg(require_evidence=True), now=at(NOW), sec_list=SEC))
+        self.assertIn("evidence: no time-machine run", why)
+        good = dict(tm, mc={"avg_R_net": 0.2})
+        self.assertEqual(verdicts(check.check([o], cfg(require_evidence=True), now=at(NOW), sec_list=SEC,
+                                              evidence=good)), ["PASS"])
+
+    def test_slippage_is_in_the_max_loss(self):
+        base = check.check([rel()], cfg(), now=at(NOW), sec_list=SEC)["results"][0]["max_loss"]
+        slipped = check.check([rel()], cfg(slippage_bps=5), now=at(NOW), sec_list=SEC)["results"][0]
+        # 30 shares x (1227.80 + 1215.30) x 5 bps = ₹36.65 on top
+        self.assertAlmostEqual(slipped["max_loss"] - base, 36.65, places=2)
+        self.assertIn("slippage allowance ₹36.65", " ".join(slipped["info"]))
+
+    def test_a_year_without_a_holiday_list_blocks_entries_unless_allowed(self):
+        res = check.check([rel()], cfg(), now=at("2027-01-04 10:00"), sec_list=SEC)
+        self.assertIn("window: there is no NSE holiday list for 2027", reasons(res))
+        res = check.check([rel()], cfg(allow_unverified_calendar=True), now=at("2027-01-04 10:00"), sec_list=SEC)
+        self.assertNotIn("holiday list", reasons(res))

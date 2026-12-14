@@ -725,6 +725,84 @@ def parse_broker_instrument(doc, path=""):
     return out
 
 
+# ---------------------------------------------------------------- path-aware checks: the bars since the last check
+
+def _bar_ts(text):
+    """A broker candle date ("2026-10-19T09:15:00+0530" or ISO) -> epoch seconds. No offset = IST."""
+    s = str(text).strip().replace("Z", "+00:00")
+    m = re.match(r"^(.*[T ]\d{2}:\d{2}(?::\d{2})?)([+-]\d{2})(\d{2})$", s)
+    if m:                                   # +0530 -> +05:30
+        s = "%s%s:%s" % m.groups()
+    dt = datetime.datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=IST)
+    return int(dt.timestamp())
+
+
+def parse_bars(doc):
+    """A saved Yahoo chart JSON (v8) or a broker's historical-data output (Kite's get_historical_data:
+    a list of {"date","open","high","low","close"}, {"data": [...]}, or {"data": {"candles": [[...]]}})
+    -> bars sorted by start time [{"t", "h", "l", "c"}]. None when it is neither shape."""
+    out = []
+    if isinstance(doc, dict) and isinstance(doc.get("chart"), dict):
+        res = (doc["chart"].get("result") or [None])[0] or {}
+        q = ((res.get("indicators") or {}).get("quote") or [{}])[0] or {}
+
+        def at(key, i):
+            arr = q.get(key) or []
+            return arr[i] if i < len(arr) else None
+        for i, t in enumerate(res.get("timestamp") or []):
+            c = at("close", i)
+            if t is None or c is None:
+                continue
+            h, lo = at("high", i), at("low", i)
+            out.append({"t": int(t), "h": float(c if h is None else h), "l": float(c if lo is None else lo),
+                        "c": float(c)})
+        return sorted(out, key=lambda b: b["t"])
+    if isinstance(doc, dict):
+        doc = doc.get("data")
+        if isinstance(doc, dict):
+            doc = doc.get("candles")
+    if not isinstance(doc, list):
+        return None
+    for c in doc:
+        if isinstance(c, list) and len(c) >= 5:
+            c = {"date": c[0], "open": c[1], "high": c[2], "low": c[3], "close": c[4]}
+        if not isinstance(c, dict) or "date" not in c or c.get("close") is None:
+            return None
+        try:
+            out.append({"t": _bar_ts(c["date"]), "h": float(c.get("high") or c["close"]),
+                        "l": float(c.get("low") or c["close"]), "c": float(c["close"])})
+        except (TypeError, ValueError):
+            continue
+    return sorted(out, key=lambda b: b["t"])
+
+
+def path_extremes(bars, since_utc, now_utc):
+    """The high and the low (with the IST time of the bar that made each) of the bars that overlap
+    since_utc..now_utc. A bar still forming counts too: a touch inside it has already happened.
+    None when no bar overlaps."""
+    if not bars:
+        return None
+    gaps = [b["t"] - a["t"] for a, b in zip(bars, bars[1:]) if b["t"] > a["t"]]
+    step = min(gaps) if gaps else 60
+    t0 = int(since_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+    t1 = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+    use = [b for b in bars if b["t"] + step > t0 and b["t"] <= t1]
+    if not use:
+        return None
+    hi = max(use, key=lambda b: b["h"])
+    lo = min(use, key=lambda b: b["l"])
+
+    def hm(t):
+        return to_ist(datetime.datetime.fromtimestamp(t, datetime.timezone.utc).replace(tzinfo=None)).strftime("%H:%M")
+    return {"high": hi["h"], "high_at": hm(hi["t"]), "low": lo["l"], "low_at": hm(lo["t"]), "bars": len(use)}
+
+
+def yahoo_path_url(ysym, host=YAHOO_HOSTS[0]):
+    return "https://%s/v8/finance/chart/%s?range=1d&interval=1m" % (host, urllib.parse.quote(ysym, safe=""))
+
+
 def pushed_from_prices(path, now_utc, max_age_min):
     """Fresh prices someone pushed into prices.json (source not yahoo)."""
     doc = _read(path, {}) if path else {}
@@ -930,17 +1008,32 @@ def evaluate(rules, quotes, status, state, now_utc):
         if not active(r, today):
             continue
         typ = {"stop": "below", "target": "above"}.get(r["type"], r["type"])
+        if typ in NO_QUOTE and not status.get("calendar_known", True) and not status.get("allow_unverified"):
+            # a year with no NSE holiday list: a holiday would look like a trading day, so clock alerts hold
+            cid = "calendar-unverified"
+            if not _rang_today(rung.get(cid), today):
+                rings.append({"id": cid, "symbol": "", "message": (
+                    "Clock alerts are on hold: there is no NSE holiday list for %s, so %s may be a holiday. Run "
+                    "alerts.py clock --refresh once NSE publishes it, or set \"allow_unverified_calendar\": true "
+                    "in trader-in/config.json to ring anyway." % (today[:4], today))})
+                rung[cid] = stamp
+            continue
         if typ == "opening_bell":
             if status["open"] and not _rang_today(rung.get(rid), today):
+                close = ("15:30 (15:15 for closing-auction F&O stocks)" if status.get("cas_close")
+                         else status.get("closes", "15:30"))
                 rings.append({"id": rid, "symbol": "", "message": "Opening bell: NSE is open (%s IST), normal "
-                              "session to 15:30." % status["now_ist"]})
+                              "session to %s." % (status["now_ist"], close)})
                 rung[rid] = stamp
             continue
         if typ == "pre_open":
             if status["phase"] == "pre_open" and not _rang_today(rung.get(rid), today):
+                if today >= NEW_PRE_OPEN.isoformat():
+                    times = "orders 09:00-09:10, market orders only to 09:05, matching 09:10-09:12"
+                else:
+                    times = "orders 09:00-09:07, matching to 09:08"
                 rings.append({"id": rid, "symbol": "", "message": "Pre-open: NSE's pre-open session is on (%s IST; "
-                              "orders 09:00-09:07, matching to 09:08), the normal session opens at 09:15."
-                              % status["now_ist"]})
+                              "%s), the normal session opens at 09:15." % (status["now_ist"], times)})
                 rung[rid] = stamp
             continue
         if typ == "time":
@@ -984,13 +1077,27 @@ def evaluate(rules, quotes, status, state, now_utc):
         p = q["price"]
         if typ in ("above", "below"):
             hit = p >= r["price"] if typ == "above" else p <= r["price"]
+            touch = None
+            new_rule = bool(r.get("added_at") and q.get("path_since") and str(r["added_at"]) > q["path_since"])
+            if not hit and not new_rule:
+                # path-aware: the bars since the last check may have touched the level and come back
+                ext = q.get("path_high") if typ == "above" else q.get("path_low")
+                if ext is not None and (ext >= r["price"] if typ == "above" else ext <= r["price"]):
+                    hit = True
+                    touch = (ext, q.get("path_high_at" if typ == "above" else "path_low_at"))
             if hit and rid not in rung:
                 word = "at or above" if typ == "above" else "at or below"
                 label = {"stop": "stop", "target": "target"}.get(r["type"], "alert level")
-                rings.append({"id": rid, "symbol": sym, "message": "%s %s %s (%s): %s your %s %s%s."
-                              % (sym, "is" if status["open"] else "last", inr(p), src_label(q), word, label,
-                                 inr(r["price"]),
-                                 (" (" + r["note"] + ")") if r.get("note") else "")})
+                note = (" (" + r["note"] + ")") if r.get("note") else ""
+                if touch:
+                    msg = ("%s traded %s %s between checks (%s): %s your %s %s%s. It is %s now."
+                           % (sym, inr(touch[0]), ("at %s IST" % touch[1]) if touch[1] else "", q.get(
+                               "path_source", "bars"), word, label, inr(r["price"]), note, inr(p)))
+                else:
+                    msg = ("%s %s %s (%s): %s your %s %s%s."
+                           % (sym, "is" if status["open"] else "last", inr(p), src_label(q), word, label,
+                              inr(r["price"]), note))
+                rings.append({"id": rid, "symbol": sym, "message": msg, "touch": bool(touch)})
                 rung[rid] = stamp
             elif not hit and rid in rung and r.get("rearm"):
                 del rung[rid]
@@ -1069,10 +1176,44 @@ def rules_from_plan(plan, cfg_flat_by=None, cas=None, today=None):
             "label": "flat by", "close": sr["close"], "square_off": sr["square_off"]}
     if str(plan.get("product", "MIS")).upper() == "MIS" and _hhmm(flat) >= _hhmm(sr["square_off"]):
         rule["at"], rule["clamped_from"] = sr["flat_by_default"], flat
-    out.append(rule)
+    out.extend(manage_rules(plan, sym, exch))
+    out.append(rule)                        # the flat-by rule stays last: plan_warnings reads it
     if plan.get("date"):
         for r in out:
             r["date"] = str(plan["date"])
+    return out
+
+
+def manage_rules(plan, sym, exch):
+    """The trade-management rules india-exit writes in plan["manage"] -> alerts: an early warning near the
+    stop, the breakeven level, a partial exit level and a time stop. Each one is advice to act on with
+    india-broker and a yes; none of them changes an order."""
+    m = plan.get("manage") if isinstance(plan.get("manage"), dict) else {}
+    out = []
+    entry, stop = plan.get("entry"), plan.get("stop")
+    if not m or not isinstance(entry, (int, float)) or not isinstance(stop, (int, float)):
+        return out
+    base = sym.lower()
+    if isinstance(m.get("near_stop_price"), (int, float)):
+        out.append({"id": "%s-plan-near-stop" % base, "symbol": sym, "exchange": exch, "type": "below",
+                    "price": float(m["near_stop_price"]),
+                    "note": "early warning: within %sR of your stop %s" % (_n(m.get("near_stop_r")), inr(stop))})
+    if isinstance(m.get("breakeven_price"), (int, float)):
+        out.append({"id": "%s-plan-breakeven" % base, "symbol": sym, "exchange": exch, "type": "above",
+                    "price": float(m["breakeven_price"]),
+                    "note": "+%sR reached: your plan moves the stop up to the entry %s (modify the SL-M leg's "
+                            "trigger_price with india-broker and your yes)" % (_n(m.get("breakeven_at_r")),
+                                                                              inr(entry))})
+    if isinstance(m.get("partial_price"), (int, float)):
+        out.append({"id": "%s-plan-partial" % base, "symbol": sym, "exchange": exch, "type": "above",
+                    "price": float(m["partial_price"]),
+                    "note": "your plan sells %s of the shares here (+%sR)"
+                            % (m.get("partial_label") or "part", _n(m.get("partial_at_r")))})
+    ts = m.get("time_stop") if isinstance(m.get("time_stop"), dict) else None
+    if ts and _hhmm(ts.get("at")):
+        out.append({"id": "%s-plan-time-stop" % base, "symbol": sym, "exchange": exch, "type": "time",
+                    "at": ts["at"], "label": "time stop: if %s is not at or above %s (+%sR) by now, your plan "
+                    "is to get out" % (sym, inr(ts.get("price") or entry), _n(ts.get("min_r", 0)))})
     return out
 
 
@@ -1234,6 +1375,61 @@ def cmd_quote(a):
     return 0 if quotes else 1
 
 
+def attach_paths(a, quotes, watched, state, status, now, errors):
+    """Path-aware stop and target checks. For each symbol with an above / below / stop / target rule, read
+    the bars since the last check (--bars SYM=FILE: a saved broker candle or Yahoo chart file; or --path:
+    Yahoo's free 1-minute bars) and put their high and low on the quote, so a level touched between two
+    checks still rings."""
+    level_syms = {parse_symbol(r["symbol"])[0] for r in watched
+                  if r.get("type") in ("above", "below", "stop", "target") and r.get("symbol")}
+    if not level_syms:
+        return
+    last = state.get("last_check")
+    since = None
+    if last:
+        try:
+            since = datetime.datetime.strptime(str(last)[:19], "%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            since = None
+    open_utc = ist_to_utc(datetime.datetime.combine(datetime.date.fromisoformat(status["date"]), OPEN))
+    if since is None or since < open_utc:
+        # the first check of the day reads the last price only: bars from before the trade (the opening
+        # range, say) would "touch" a stop that did not exist yet
+        return
+    files = {}
+    for spec in getattr(a, "bars", None) or []:
+        sym, eq, path = str(spec).partition("=")
+        if not eq or not path:
+            raise AlertError("--bars wants SYMBOL=FILE (a saved broker candle or Yahoo chart file), got %r" % spec)
+        files[parse_symbol(sym)[0]] = path
+    for sym in sorted(level_syms & set(quotes)):
+        bars, src = None, None
+        if sym in files:
+            bars = parse_bars(_read(files[sym], None))
+            src = "bars in %s" % os.path.basename(files[sym])
+            if bars is None:
+                errors.append("%s is not a broker candle or Yahoo chart file: %s checked on its last price only"
+                              % (files[sym], sym))
+                continue
+        elif getattr(a, "path", False) and not a.offline:
+            exch = quotes[sym].get("exchange", "NSE")
+            try:
+                ysym = yahoo_symbol(sym, exch)
+                code, body = _get(yahoo_path_url(ysym))
+                bars = parse_bars(json.loads(body)) if code == 200 else None
+                src = "Yahoo 1-minute bars, free, can lag"
+            except (AlertError, ValueError) as e:
+                errors.append("no 1-minute bars for %s (%s): checked on its last price only" % (sym, e))
+                continue
+        if not bars:
+            continue
+        ext = path_extremes(bars, since, now)
+        if ext:
+            quotes[sym].update({"path_high": ext["high"], "path_high_at": ext["high_at"], "path_low": ext["low"],
+                                "path_low_at": ext["low_at"], "path_source": src, "path_bars": ext["bars"],
+                                "path_since": _stamp(since)})
+
+
 def cmd_check(a):
     doc = _read(a.rules, None)
     if not doc or not doc.get("rules"):
@@ -1281,6 +1477,10 @@ def cmd_check(a):
             if quotes[s].get("band") and not quotes[s].get("prev_close"):
                 errors.append("%s: no previous close, so no circuit levels" % s)
     state = _read(a.state, {})
+    cfg = _read(a.config, {}) if getattr(a, "config", None) else {}
+    if isinstance(cfg, dict) and cfg.get("allow_unverified_calendar"):
+        status["allow_unverified"] = True
+    attach_paths(a, quotes, watched, state, status, now, errors)
     rings, state = evaluate(rules, quotes, status, state, now)
     if not a.no_write:
         _write(a.state, state)
@@ -1325,6 +1525,10 @@ def cmd_add(a):
         cas = _cas_for(a, parse_symbol(plan.get("symbol", ""), plan.get("exchange"))[0], now) \
             if plan.get("symbol") else None
         new = rules_from_plan(plan, (cfg or {}).get("flat_by"), cas)
+        added = _stamp(parse_now(getattr(a, "now", None)))
+        for r in new:
+            if r.get("type") in ("above", "below", "stop", "target"):
+                r["added_at"] = added       # path checks never look at bars from before a rule existed
         ids = {r["id"] for r in new}
         doc["rules"] = [r for r in doc["rules"] if r.get("id") not in ids] + new
         state = _read(a.state, {})
@@ -1403,6 +1607,8 @@ def cmd_add(a):
             rule["note"] = a.note
     if a.date:
         rule["date"] = a.date
+    if rule.get("type") in ("above", "below", "stop", "target"):
+        rule["added_at"] = _stamp(parse_now(getattr(a, "now", None)))   # for the path-aware check
     validate(rule)
     if any(r.get("id") == rule["id"] for r in doc["rules"]):
         raise AlertError("a rule with id %s already exists" % rule["id"])
@@ -1502,6 +1708,13 @@ def main(argv=None):
     p.add_argument("--broker-instrument", action="append", metavar="FILE",
                    help="a saved broker instrument-lookup answer, e.g. Kite's search_instruments: today's official circuit limits (repeatable)")
     p.add_argument("--no-write", action="store_true")
+    p.add_argument("--bars", action="append", metavar="SYM=FILE",
+                   help="path-aware stop/target: a saved broker candle file (Kite get_historical_data, minute) or "
+                        "Yahoo chart file for SYM; its high and low since the last check count (repeatable)")
+    p.add_argument("--path", action="store_true",
+                   help="path-aware stop/target from Yahoo's free 1-minute bars since the last check")
+    p.add_argument("--config", default="trader-in/config.json",
+                   help="allow_unverified_calendar: true lets clock alerts ring in a year with no NSE holiday list")
     p = sub.add_parser("add", help="add a rule")
     p.add_argument("--rules", default="trader-in/alerts.json")
     p.add_argument("--state", default="trader-in/state/alerts.json")

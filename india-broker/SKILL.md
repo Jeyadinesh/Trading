@@ -44,13 +44,17 @@ Two yeses from the user, one PASS from the rules. No yes, no order.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" show                     # every ticket, READY or not
-python3 "${CLAUDE_SKILL_DIR}/ticket.py" show --kite-ltp trader-in/kite/RELIANCE-ltp-2026-10-23.json
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" show --kite-ltp trader-in/broker/RELIANCE-ltp-2026-10-23.json
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes"
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" result --index 1 --status placed --broker-id ID --filled-qty 30 --filled-price 1228.10
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" exits --index 1 --last-price 1228.10
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" fill --symbol RELIANCE --side sell --qty 30 --price 1240.30
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" flatten --symbol RELIANCE --qty 30 --fo-list trader-in/fo_list.txt
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" log
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" reconcile --positions trader-in/broker/positions.json --kite-orders trader-in/broker/orders.json
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" panic --positions trader-in/broker/positions.json --kite-orders trader-in/broker/orders.json
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" journal --days 20
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" paper-run --index 1 --bars trader-in/broker/RELIANCE-5minute-2026-10-19.json
 ```
 
 `ticket.py` never talks to a broker. It renders tickets, checks that a reply
@@ -161,7 +165,7 @@ the exit legs go in:
 4. **Paper**: approve prints the simulated fill (at `--fill-price`, the limit, a Kite price from
    `--kite-ltp` / `--price`, else the plan's entry, and it says which). Stop. No Kite call.
    **Live**: before asking for the yes, fetch `get_ltp` (read only) for the symbol, save it verbatim to
-   `trader-in/kite/<SYMBOL>-ltp-<date>.json` and show the ticket with `--kite-ltp FILE`: the ticket then
+   `trader-in/broker/<SYMBOL>-ltp-<date>.json` (the folder every skill reads broker answers from) and show the ticket with `--kite-ltp FILE`: the ticket then
    reads "last price 1190.00 (Kite, live, get_ltp)". Without it the ticket says NOT FETCHED. Only after
    "Recorded your yes", call `place_order` with exactly the JSON the ticket printed. Claude's card appears: Allow once or Deny.
 5. Record what happened: `ticket.py result --index N --status placed
@@ -194,6 +198,32 @@ the exit legs go in:
      `cancel_order` each, Needs approval), or for CNC delete the GTT
      (`get_gtts`, `delete_gtt_order`), so they cannot sell the same shares
      again. Then `place_order` with the ticket, then `result`.
+
+## Reconcile, panic, journal and paper replay
+
+- **Exit mode** `"exit_mode"` in the config: `"both"` (the default) prints the SL-M and the LIMIT target
+  legs for MIS; `"stop-only"` (the example config) prints only the SL-M and says how to take the
+  target: india-alerts rings at the target, you **cancel the SL-M first** (`cancel_order`), then sell.
+  Two live SELL legs for the same shares can both fill and leave you short; one leg cannot.
+- **reconcile** (live, before every new entry and after any exit): fetch `get_positions` and `get_orders`
+  (read only), save them verbatim under `trader-in/broker/`, then `ticket.py reconcile --positions FILE
+  --kite-orders FILE`. It compares open SELL orders with what is held (MIS positions, plus
+  `trader-in/portfolio.json` for CNC) and lists every orphan (a SELL for more shares than are held), with
+  the exact `cancel_order` call for each. It writes `trader-in/state/reconcile.json`; india-risk blocks
+  a live entry while that file is missing, old, or lists a problem.
+- **panic** (get flat now): from the same two files it prints every `cancel_order` for the open orders,
+  then writes a MARKET SELL ticket (tag `indiapanic`) per open MIS position to `trader-in/orders.json`.
+  Each one still goes through /india-risk and gets its own yes. `--pack-only` limits it to orders tagged
+  by this pack.
+- **journal**: the closed trades in `trader-in/state/broker.json` (oldest lot first, net of charges), each
+  in rupees and in R against its planned risk, with the setup and the exit; then a summary per setup and
+  overall: trades, win rate with a 90 % Wilson interval, average and total R, and the share that hit the
+  target, the stop or neither. `--all` for every day, `--json` for the numbers. A small sample says so.
+- **paper-run**: plays an approved paper order forward on saved 5-minute candles: the stop first in a bar
+  that touches both, a bar that opens below the stop fills at its open, the target at the target, else
+  out at the open of the first bar at or after `flat_by`. It records the exit fill, so `journal` scores
+  paper trades the same way as live ones.
+- Paper MARKET fills take `slippage_bps` from the config against you.
 
 ## Example: RELIANCE on Monday 2026-10-19
 

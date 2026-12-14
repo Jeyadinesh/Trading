@@ -148,6 +148,24 @@ through the conversation.
   ended at 15:15 or 15:30. Before 09:30:
   the range is still forming. Weekends and NSE holidays: the market is closed.
 
+## Break quality, VWAP and the chase cap
+
+- **Break quality** (every trigger): how far the close went through the level (under 0.1 % is
+  **WEAK**: one tick can undo it), where it closed in its bar, and the session VWAP when the bars carry
+  volume. Written to `trader-in/entry.json` as `quality`.
+- `--require-vwap` (or `"require_vwap": true` in the config): a close above the level but at or under the
+  session VWAP does not count. Yahoo books 0 volume on many NSE bars, so with no volume there is no VWAP
+  and the rule cannot apply; broker candles carry the real volume.
+- **max_entry** (`--max-chase-pct`, default 0.2, or `max_chase_pct` in the config): the trigger close
+  plus that much, on the tick: the highest price worth paying. In `entry.json`, read by india-exit and
+  india-budget (`--limit max`).
+- **STALE**: when the last price (`--broker-ltp` / `--price`, else the last closed bar) is above
+  max_entry, the output says STALE, `entry.json` has `"stale": true`, and it no longer says "the moment to
+  get in". The trade that triggered is gone.
+- **Background watch**: `entry.py watch` exits 0 on a trigger. Run it in the background and, when it ends,
+  send the user a push notification (Claude's notification tool, where the client has one) with the
+  TRIGGERED line, so nobody has to sit and watch.
+
 ## Steps
 
 1. Get the symbol from the user, or run `entry.py watchlist` after

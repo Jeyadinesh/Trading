@@ -191,6 +191,22 @@ itself. Yahoo's can lag.
   says so: weekends are known, holidays are not. Run `clock --refresh` once
   NSE publishes the list.
 
+## Between checks, trade management and the calendar
+
+- **Between checks**: a stop or level can trade and come back between two checks. With `--bars SYM=FILE`
+  (saved 1-minute candles, e.g. Kite's `get_historical_data`) or `--path` (Yahoo 1-minute, online), an
+  above / below / stop / target rule also rings when the bar highs or lows since the last check crossed
+  it: "traded ₹X at HH:MM IST between checks". Only after a check earlier the same day, so the opening
+  range never "touches" yesterday's stop, and only for rules added before those bars.
+- **Trade management** from `plan["manage"]` (india-exit `--breakeven-at`, `--near-stop`, `--partial`,
+  `--time-stop`): `add --from-plan` adds those alerts before the flat-by one. Each is advice; the move is
+  made with india-broker and a yes.
+- **No holiday list** for the year (2027 until NSE publishes it): the time, pre-open and opening-bell
+  alerts hold and one `calendar-unverified` alert rings each day instead. `"allow_unverified_calendar":
+  true` in the config (after checking nseindia.com) lets them ring.
+- From 2026-09-07 the pre-open alert gives NSE's new timings (orders 09:00-09:10, market orders only to
+  09:05, matching 09:10-09:12); the opening bell says 15:15 for closing-auction stocks.
+
 ## Steps
 
 1. Right after india-exit writes the plan, run `add --from-plan`. Confirm the

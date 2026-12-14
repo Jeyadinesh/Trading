@@ -157,6 +157,25 @@ A level setup has no opening range to lean on, so it needs a stop you name.
   square-off (15:12 CAS, 15:25 non-CAS) is moved back to the default with a
   warning. An entry at or after the flat-by time is refused.
 
+## Trade management, slippage and the chase cap
+
+Optional; written to `plan["manage"]`, rung by india-alerts (`add --from-plan`) and replayed by
+india-timemachine. None of it is an order: each move is a modify or a sell you make with india-broker
+and a yes.
+
+- `--breakeven-at 1R`: at entry + 1R (rounded up to the tick), move the stop to the entry.
+- `--near-stop 0.25R`: an early warning 0.25R above the stop.
+- `--partial 50%@1R`: sell half at entry + 1R (rounded down, like the target).
+- `--time-stop 13:30@0.5R`: not at entry + 0.5R by 13:30 IST, get out; must be after the entry and
+  before flat-by.
+- Each also comes from `trader-in/config.json` (`breakeven_at_r`, `near_stop_r`, `partial`,
+  `time_stop`) when the flag is not given; `--no-manage` ignores those. A level at or past the target is
+  refused.
+- `slippage_bps` in the config adds `risk_per_share_effective` (the risk plus that slippage on the entry
+  and on the stop fill).
+- `max_entry` from `trader-in/entry.json` (india-entry's chase cap) is carried into the plan; a trigger
+  india-entry marked STALE gets a warning to re-plan at the real price.
+
 ## Steps
 
 1. Run it right after `/india-entry` triggers. Before that, `--entry PRICE`

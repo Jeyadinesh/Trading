@@ -47,6 +47,22 @@ squared-off order), so a later flat-by gets a warning and one at or after the
 15:30 close is refused. "min_reward_risk" (default 1.0) only warns here;
 india-risk enforces it.
 
+Trade management (optional, written to plan["manage"] for india-alerts and
+india-timemachine; nothing here changes an order):
+  --breakeven-at 1R      once the price reaches entry + 1R, move the stop up
+                         to the entry (alerts rings; you modify the SL-M with
+                         india-broker and a yes; the time machine replays it)
+  --near-stop 0.25R      an early warning 0.25R above the stop
+  --partial 50%@1R       sell half at entry + 1R (an alert, not an order)
+  --time-stop 13:30@0.5R if it is not at entry + 0.5R by 13:30 IST, get out
+Each also reads from trader-in/config.json ("breakeven_at_r", "near_stop_r",
+"partial", "time_stop") when the flag is not given; --no-manage skips them.
+
+Slippage: "slippage_bps" in the config (e.g. 5) is copied to the plan with
+risk_per_share_effective = the risk plus that much slippage on the entry and
+on the stop fill, the figure india-budget sizes from. A max_entry in
+entry.json (the highest price worth chasing to) is carried to the plan.
+
 A stop is a plan, not a guarantee: a gap or a fast market can fill past it.
 Exit codes: plan 0 = a plan, 1 = refused or an error. show 0 = a plan exists.
 """
@@ -72,7 +88,8 @@ BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.3
 BACKOFF = 5.0
 HOSTS = ("query1", "query2")
 INTERVALS = {"1m": 60, "5m": 300}
-DEFAULTS = {"flat_by": "auto", "min_reward_risk": 1.0}    # auto: 15:00 for a CAS stock, 15:10 otherwise
+DEFAULTS = {"flat_by": "auto", "min_reward_risk": 1.0,    # auto: 15:00 for a CAS stock, 15:10 otherwise
+            "breakeven_at_r": None, "near_stop_r": None, "partial": None, "time_stop": None, "slippage_bps": 0}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 PAISA = Decimal("0.01")
@@ -994,6 +1011,8 @@ def gather(a):
                 "or_minutes": orr.get("minutes") or a.or_minutes,
                 "prev_close": a.prev_close if a.prev_close is not None else doc.get("prev_close"),
                 "entry_source": "flags" if a.entry is not None else str(doc.get("source") or "yahoo").lower(),
+                "max_entry": doc.get("max_entry") if a.entry is None else None,
+                "stale": bool(doc.get("stale")) and a.entry is None,
                 "source": path}
         if info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
@@ -1166,6 +1185,7 @@ def build_plan(a, now_utc):
                 atr, atr_n, lower, tick)
     flat_by, flat_warns = resolve_flat_by(day, a.flat_by, cfg, entry_time, rules)
     warnings = flat_warns + warnings
+    manage = manage_plan(a, cfg, c, entry_time, flat_by)
     if upper is not None and c["entry"] >= upper * Decimal("0.99"):
         warnings.append("The entry %s is within 1%% of the upper circuit %s: it can lock there with no sellers, "
                         "and india-risk blocks entries at or near it." % (inr(c["entry"]), inr(upper)))
@@ -1193,6 +1213,29 @@ def build_plan(a, now_utc):
             "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
     if series in ("BE", "BZ"):
         plan["product"] = "CNC"
+    if manage:
+        plan["manage"] = manage
+    try:
+        bps = D(cfg.get("slippage_bps") or 0, "slippage_bps")
+    except PlanError:
+        bps = Decimal(0)
+    if bps > 0:
+        plan["slippage_bps"] = float(bps)
+        plan["risk_per_share_effective"] = float(paise(c["risk"] + (c["entry"] + c["stop"]) * bps / Decimal(10000)))
+    if info.get("stale"):
+        warnings.append("india-entry marked this trigger STALE: the price had already run past its max entry. "
+                        "Planning from the old trigger price understates the risk; re-plan with --entry at the "
+                        "real price, or skip it.")
+    me = info.get("max_entry")
+    if me is not None:
+        me = paise(me)
+        if me < c["entry"]:
+            warnings.append("max_entry %s from the entry file is under the entry %s: dropped." % (inr(me), inr(c["entry"])))
+        else:
+            plan["max_entry"] = float(me)
+            if me >= c["target"]:
+                warnings.append("max_entry %s is at or above the target %s: chasing that far leaves no reward."
+                                % (inr(me), inr(c["target"])))
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
@@ -1211,6 +1254,78 @@ def build_plan(a, now_utc):
     if day != today:
         warnings.append("This plan is for %s, not today (%s)." % (day.isoformat(), today.isoformat()))
     return plan, warnings
+
+
+def _r_value(text, what):
+    t = str(text).strip().upper().rstrip("R").strip()
+    v = D(t, what)
+    if v <= 0:
+        raise PlanError("%s must be above 0R, not %s" % (what, text))
+    return v
+
+
+def _tick_round(price, tick, mode):
+    rounding = {"down": ROUND_FLOOR, "up": ROUND_CEILING, "nearest": ROUND_HALF_UP}[mode]
+    return ((D(price) / tick).quantize(Decimal("1"), rounding=rounding) * tick).quantize(PAISA)
+
+
+def manage_plan(a, cfg, c, entry_time, flat_by):
+    """india-exit's trade management -> plan["manage"] (prices on the tick grid) or None.
+    Rules: every level sits between the stop and the target; the time stop is after the entry and before
+    flat-by. All of it is advice that india-alerts rings on; none of it is an order."""
+    if getattr(a, "no_manage", False):
+        return None
+    pick = lambda flag, key: flag if flag is not None else cfg.get(key)
+    be, ns, pa, ts = (pick(a.breakeven_at, "breakeven_at_r"), pick(a.near_stop, "near_stop_r"),
+                      pick(a.partial, "partial"), pick(a.time_stop, "time_stop"))
+    if not any(x not in (None, "", False) for x in (be, ns, pa, ts)):
+        return None
+    entry, stop, risk, tick, tr = c["entry"], c["stop"], c["risk"], c["tick"], c["target_r"]
+    m = {}
+    if be not in (None, "", False):
+        r = _r_value(be, "--breakeven-at")
+        if r >= tr:
+            raise PlanError("--breakeven-at %sR is at or past the %sR target: the trade is over by then" % (num(r), num(tr)))
+        m["breakeven_at_r"] = float(r)
+        m["breakeven_price"] = float(_tick_round(entry + r * risk, tick, "up"))
+        m["breakeven_stop"] = float(entry)
+    if ns not in (None, "", False):
+        r = _r_value(ns, "--near-stop")
+        if r >= 1:
+            raise PlanError("--near-stop %sR is at or above the entry: give a fraction of R such as 0.25R" % num(r))
+        m["near_stop_r"] = float(r)
+        m["near_stop_price"] = float(_tick_round(stop + r * risk, tick, "up"))
+    if pa not in (None, "", False):
+        mt = re.match(r"^\s*(\d+(?:\.\d+)?)\s*%\s*@\s*([\d.]+)\s*R?\s*$", str(pa), re.I)
+        if not mt:
+            raise PlanError("--partial wants PCT%%@R, e.g. 50%%@1R, not %r" % pa)
+        share, r = D(mt.group(1)), _r_value(mt.group(2), "--partial")
+        if not 0 < share < 100:
+            raise PlanError("--partial sells between 1 and 99 percent of the shares, not %s%%" % num(share))
+        if r >= tr:
+            raise PlanError("--partial at %sR is at or past the %sR target" % (num(r), num(tr)))
+        m["partial_pct"] = float(share)
+        m["partial_label"] = {Decimal(50): "half", Decimal(25): "a quarter"}.get(share, "%s%%" % num(share))
+        m["partial_at_r"] = float(r)
+        m["partial_price"] = float(_tick_round(entry + r * risk, tick, "down"))
+    if ts not in (None, "", False):
+        if isinstance(ts, dict):
+            at_txt, r_txt = ts.get("at"), str(ts.get("min_r", 0))
+        else:
+            parts = str(ts).split("@")
+            at_txt, r_txt = parts[0], (parts[1] if len(parts) > 1 else "0")
+        at = parse_hhmm(str(at_txt).strip(), "--time-stop")
+        r = D(str(r_txt).strip().upper().rstrip("R").strip() or "0", "--time-stop")
+        if r < 0 or r >= tr:
+            raise PlanError("--time-stop's R must be from 0 to under the %sR target, not %s" % (num(tr), num(r)))
+        fb = parse_hhmm(flat_by, "flat_by")
+        if at >= fb:
+            raise PlanError("--time-stop %s is at or after flat-by %s: flat-by already gets you out" % (hm(at), flat_by))
+        if entry_time is not None and at <= entry_time:
+            raise PlanError("--time-stop %s is not after the entry at %s" % (hm(at), hm(entry_time)))
+        m["time_stop"] = {"at": hm(at), "min_r": float(r),
+                          "price": float(_tick_round(entry + r * risk, tick, "up"))}
+    return m
 
 
 def describe(plan):
@@ -1236,6 +1351,24 @@ def describe(plan):
     out.append("  Reward:risk   %s" % ratio(plan["reward_risk"]))
     out.append("  Flat by       %s IST, win or lose: no overnight hold (Zerodha squares off MIS at %s)"
                % (plan["flat_by"], plan.get("square_off") or "15:12"))
+    if plan.get("max_entry") is not None:
+        out.append("  Max entry     %s: do not chase past it" % inr(plan["max_entry"]))
+    if plan.get("risk_per_share_effective") is not None:
+        out.append("  With slippage %s a share at risk (%s bps on the entry and on the stop fill)"
+                   % (inr(plan["risk_per_share_effective"]), num(D(plan["slippage_bps"]))))
+    m = plan.get("manage") or {}
+    if m.get("near_stop_price") is not None:
+        out.append("  Near stop     %s  early warning, %sR above the stop" % (inr(m["near_stop_price"]),
+                                                                          num(D(m["near_stop_r"]))))
+    if m.get("breakeven_price") is not None:
+        out.append("  Breakeven     at %s (+%sR) move the stop up to the entry %s" % (
+            inr(m["breakeven_price"]), num(D(m["breakeven_at_r"])), inr(plan["entry"])))
+    if m.get("partial_price") is not None:
+        out.append("  Partial       sell %s at %s (+%sR)" % (m["partial_label"], inr(m["partial_price"]),
+                                                       num(D(m["partial_at_r"]))))
+    if m.get("time_stop"):
+        out.append("  Time stop     not at %s (+%sR) by %s IST: get out" % (
+            inr(m["time_stop"]["price"]), num(D(m["time_stop"]["min_r"])), m["time_stop"]["at"]))
     if plan.get("tick") is not None:
         out.append("  Tick          %s (%s)" % (inr(plan["tick"]), "broker instrument" if plan.get("tick_source") == "broker"
                                               else "NSE tick-size table"))
@@ -1329,6 +1462,11 @@ def main(argv=None):
                    help="saved broker instrument-lookup output, e.g. Kite's search_instruments: its tick and circuit limits win for that day")
     p.add_argument("--broker-ltp", metavar="FILE", help="saved broker LTP/quote output, e.g. Kite's get_ltp: the entry with --symbol")
     p.add_argument("--price", action="append", metavar="SYM=PRICE", help="a last price you give: the entry with --symbol")
+    p.add_argument("--breakeven-at", metavar="R", help="move the stop to the entry once the price is up this many R (e.g. 1R)")
+    p.add_argument("--near-stop", metavar="R", help="an early-warning alert this many R above the stop (e.g. 0.25R)")
+    p.add_argument("--partial", metavar="PCT@R", help="sell part at a level, e.g. 50%%@1R")
+    p.add_argument("--time-stop", metavar="HH:MM@R", help="out if not up this many R by then, e.g. 13:30@0.5R")
+    p.add_argument("--no-manage", action="store_true", help="ignore the config's trade-management defaults")
     p.add_argument("--config", default="trader-in/config.json")
     p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop or the previous close")
     p.add_argument("--now", help='pretend it is this India time, e.g. "2026-10-19 09:50"')

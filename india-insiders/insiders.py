@@ -405,6 +405,106 @@ def select_pit(rows, category=None, action=None, since=None, until=None, who=Non
     return out
 
 
+# ---------------------------------------------------------------- summary
+
+GROUPS = (("promoter", "promoter"), ("director", "director"), ("kmp", "key managerial"),
+          ("relative", "immediate relative"), ("employee", "employee"), ("employee", "designated"))
+CLUSTER_MIN = 3        # this many different insiders buying on the market in the window = a cluster
+
+
+def _group(category):
+    c = (category or "").lower()
+    for name, word in GROUPS:
+        if word in c:
+            return name
+    return "other"
+
+
+def summarize_pit(rows, since, until, cluster_min=CLUSTER_MIN):
+    """Net open-market buying and selling by insiders, by category, over [since, until] (by trade date, else
+    the disclosure date). Only market trades in equity shares count: gifts, pledges, ESOP allotments,
+    off-market and inter-se transfers move shares without anyone paying the market price for them, so they
+    are counted aside, not netted. A cluster = cluster_min or more DIFFERENT insiders buying (or selling) on
+    the market in the window: one insider's trade can be about their own money; several at once is a signal
+    worth reading."""
+    groups, excluded, late = {}, {}, 0
+    buyers, sellers = set(), set()
+    for r in rows:
+        day = r.get("trade_to") or r.get("disclosed") or ""
+        if not day or day < since or day > until:
+            continue
+        if "equity" not in (r.get("security") or "equity").lower():
+            excluded["not equity shares"] = excluded.get("not equity shares", 0) + 1
+            continue
+        if r.get("mode") != "market" or r.get("action") not in ("buy", "sell"):
+            key = r.get("mode") if r.get("mode") not in (None, "?", "market") else r.get("action") or "other"
+            excluded[key] = excluded.get(key, 0) + 1
+            continue
+        g = groups.setdefault(_group(r.get("category")), {"bought_shares": 0, "sold_shares": 0, "bought_inr": 0.0,
+                                                         "sold_inr": 0.0, "buyers": set(), "sellers": set(),
+                                                         "filings": 0})
+        g["filings"] += 1
+        sh, val = r.get("shares") or 0, r.get("value_inr") or 0.0
+        who = " ".join(_norm(r.get("who") or "?"))
+        if r["action"] == "buy":
+            g["bought_shares"] += sh
+            g["bought_inr"] += val
+            g["buyers"].add(who)
+            buyers.add(who)
+        else:
+            g["sold_shares"] += sh
+            g["sold_inr"] += val
+            g["sellers"].add(who)
+            sellers.add(who)
+        late += 1 if r.get("late") else 0
+    out = {}
+    for name, g in groups.items():
+        out[name] = {"net_shares": g["bought_shares"] - g["sold_shares"],
+                     "net_inr": round(g["bought_inr"] - g["sold_inr"], 2),
+                     "bought_inr": round(g["bought_inr"], 2), "sold_inr": round(g["sold_inr"], 2),
+                     "buyers": len(g["buyers"]), "sellers": len(g["sellers"]), "filings": g["filings"]}
+    net = round(sum(v["net_inr"] for v in out.values()), 2)
+    return {"since": since, "until": until, "by_category": out, "net_inr": net,
+            "market_buyers": len(buyers), "market_sellers": len(sellers),
+            "cluster_buying": len(buyers) >= cluster_min, "cluster_selling": len(sellers) >= cluster_min,
+            "cluster_min": cluster_min, "excluded": excluded, "late_filings": late}
+
+
+def _signed(v):
+    return ("-" if v < 0 else "+" if v > 0 else "") + rupees(abs(v))
+
+
+def render_summary(symbol, sm):
+    lines = ["Insider open-market trades in %s, %s to %s (SEBI PIT, by trade date):" % (symbol, sm["since"],
+                                                                                       sm["until"])]
+    if not sm["by_category"]:
+        lines.append("  none on the market in this window.")
+    for name in ("promoter", "director", "kmp", "relative", "employee", "other"):
+        g = sm["by_category"].get(name)
+        if not g:
+            continue
+        lines.append("  %-9s net %s (%s shares): bought %s by %d, sold %s by %d, %d filing(s)" % (
+            name, _signed(g["net_inr"]), ("+" if g["net_shares"] > 0 else "") + group_in(g["net_shares"]), rupees(g["bought_inr"]), g["buyers"],
+            rupees(g["sold_inr"]), g["sellers"], g["filings"]))
+    lines.append("  all insiders: net %s; %d different buyers, %d different sellers on the market."
+                 % (_signed(sm["net_inr"]), sm["market_buyers"], sm["market_sellers"]))
+    if sm["cluster_buying"]:
+        lines.append("  CLUSTER BUYING: %d or more different insiders bought on the market in this window."
+                     % sm["cluster_min"])
+    if sm["cluster_selling"]:
+        lines.append("  CLUSTER SELLING: %d or more different insiders sold on the market in this window."
+                     % sm["cluster_min"])
+    if sm["excluded"]:
+        lines.append("  Not netted (no market price paid): %s." % ", ".join(
+            "%d %s" % (n, k) for k, n in sorted(sm["excluded"].items())))
+    if sm["late_filings"]:
+        lines.append("  %d of the market trades were filed late (over %d trading days)." % (sm["late_filings"],
+                                                                                          LATE_TRADING_DAYS))
+    lines.append("Insiders sell for many reasons (tax, a house, diversifying); they buy on the market for one. "
+                 "A summary of public filings, not advice.")
+    return "\n".join(lines) + "\n"
+
+
 # ---------------------------------------------------------------- deals
 
 def _deal(kind, date, symbol, name, client, side, qty, price, remarks=None):
@@ -733,6 +833,14 @@ def _parser():
     p.add_argument("--offline", metavar="DIR", help="folder with bulk.csv and block.csv")
     files(p)
 
+    p = sub.add_parser("summary", help="net insider open-market buying by category, with a cluster flag")
+    p.add_argument("symbol")
+    p.add_argument("--days", type=int, default=90, help="the window, in calendar days (default 90)")
+    p.add_argument("--to", dest="until", type=_iso_arg, help="the window's last day (default today)")
+    p.add_argument("--cluster", type=int, default=CLUSTER_MIN, help="different insiders that make a cluster")
+    p.add_argument("--offline", metavar="FILE", help="a saved corporates-pit JSON")
+    p.add_argument("--json", action="store_true")
+
     p = sub.add_parser("investors", help="the saved list of investor names to follow")
     p.add_argument("op", choices=["list", "add", "remove"])
     p.add_argument("names", nargs="*")
@@ -813,6 +921,24 @@ def _run(args):
         print("\n".join(names) if names else "No saved investors. Add one: "
               "insiders.py investors add \"Ashish Kacholia\"")
         return 0
+
+    if args.cmd == "summary":
+        if args.days <= 0 or args.cluster <= 0:
+            raise InsidersError("--days and --cluster must be above 0")
+        until = args.until or today_ist().isoformat()
+        since = (_dt.date.fromisoformat(until) - _dt.timedelta(days=args.days)).isoformat()
+        sym = _sym(args.symbol)
+        if args.offline:
+            rows = parse_pit(json.loads(_read(args.offline)))
+        else:
+            rows = fetch_pit(session, sym, since, until)
+        rows = [r for r in rows if r["symbol"] == sym]
+        sm = summarize_pit(rows, since, until, args.cluster)
+        if args.json:
+            print(json.dumps(dict(sm, symbol=sym), indent=2, ensure_ascii=False))
+        else:
+            sys.stdout.write(render_summary(sym, sm))
+        return 0 if sm["by_category"] else 1
 
     if args.cmd == "pit":
         if args.offline:

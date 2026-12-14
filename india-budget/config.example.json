@@ -22,5 +22,18 @@
   "allow_margin": false,
   "allow_short": false,
   "cas_symbols_extra": [],
-  "non_cas_symbols": []
+  "non_cas_symbols": [],
+  "daily_loss_mode": "realized",
+  "max_consecutive_losses": 2,
+  "cooldown_after_loss_min": 15,
+  "no_reentry_after_stop": true,
+  "slippage_bps": 0,
+  "max_chase_r": 0.1,
+  "exit_mode": "stop-only",
+  "require_reconcile_live": true,
+  "block_on_results_day": true,
+  "require_evidence": false,
+  "min_evidence_r": 0.0,
+  "negative_evidence_risk_pct": 50,
+  "allow_unverified_calendar": false
 }

@@ -487,3 +487,56 @@ class SkillDoc(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Manage(unittest.TestCase):
+    """Trade management in plan["manage"], slippage and max_entry (borrows Cli's offline setup)."""
+    setUp, tearDown, write, plan = Cli.setUp, Cli.tearDown, Cli.write, Cli.plan
+    BASE = ["--symbol", "reliance", "--entry", "1227.80", "--or-high", "1223.40", "--or-low", "1207.30",
+            "--time", "9:50 AM", "--entry-bar", "6", "--date", "2026-10-19", "--prev-close", "1211.2"]
+
+    def test_levels_on_the_tick_grid(self):
+        code, text, err = self.plan(*(self.BASE + ["--breakeven-at", "1R", "--near-stop", "0.25R",
+                                                   "--partial", "50%@1R", "--time-stop", "13:30@0.5R", "--json"]))
+        self.assertEqual(code, 0, err)
+        m = json.loads(text)["manage"]
+        self.assertEqual((m["breakeven_price"], m["breakeven_stop"]), (1240.3, 1227.8))
+        self.assertEqual(m["near_stop_price"], 1218.5)               # 1215.30 + 3.125, up to the 0.10 tick
+        self.assertEqual((m["partial_price"], m["partial_label"]), (1240.3, "half"))
+        self.assertEqual(m["time_stop"], {"at": "13:30", "min_r": 0.5, "price": 1234.1})
+        code, text, _ = self.plan(*(self.BASE + ["--breakeven-at", "1R", "--near-stop", "0.25R",
+                                                 "--partial", "50%@1R", "--time-stop", "13:30@0.5R"]))
+        for s in ("Breakeven     at ₹1,240.30 (+1R) move the stop up to the entry ₹1,227.80",
+                  "Near stop     ₹1,218.50", "Partial       sell half at ₹1,240.30", "Time stop     not at ₹1,234.10"):
+            self.assertIn(s, text)
+        self.assertNotIn("manage", json.loads(self.plan(*(self.BASE + ["--json"]))[1]))
+
+    def test_alerts_turn_it_into_rules(self):
+        alerts = load("india-alerts", "alerts")
+        code, text, _ = self.plan(*(self.BASE + ["--breakeven-at", "1R", "--time-stop", "13:30@0.5R", "--json"]))
+        rules = alerts.manage_rules(json.loads(text), "RELIANCE", "NSE")
+        self.assertEqual([r["id"] for r in rules], ["reliance-plan-breakeven", "reliance-plan-time-stop"])
+        self.assertEqual(rules[0]["price"], 1240.3)
+
+    def test_refusals(self):
+        for extra, why in ((["--breakeven-at", "2R"], "at or past the 2R target"),
+                           (["--near-stop", "1R"], "at or above the entry"),
+                           (["--partial", "half"], "wants PCT%@R"),
+                           (["--time-stop", "15:05@0.5R"], "at or after flat-by 15:00"),
+                           (["--time-stop", "09:40@0"], "not after the entry")):
+            code, _, err = self.plan(*(self.BASE + extra))
+            self.assertEqual(code, 1, extra)
+            self.assertIn(why, err)
+
+    def test_config_defaults_slippage_and_max_entry(self):
+        self.write(os.path.join("trader-in", "config.json"), {"breakeven_at_r": 1, "slippage_bps": 5})
+        code, text, err = self.plan(*(self.BASE + ["--json"]))
+        p = json.loads(text)
+        self.assertEqual(p["manage"]["breakeven_price"], 1240.3)
+        # 12.50 + 5 bps of (1227.80 + 1215.30) = 12.50 + 1.22 = 13.72
+        self.assertEqual((p["slippage_bps"], p["risk_per_share_effective"]), (5.0, 13.72))
+        self.assertNotIn("manage", json.loads(self.plan(*(self.BASE + ["--json", "--no-manage"]))[1]))
+        self.write(os.path.join("trader-in", "entry.json"), dict(EXAMPLE_ENTRY, max_entry=1229.0))
+        code, text, err = self.plan("--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(text)["max_entry"], 1229.0)

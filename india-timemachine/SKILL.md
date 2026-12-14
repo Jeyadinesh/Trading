@@ -178,6 +178,24 @@ the 5-minute grid, a sell: this pack is long only). A live in-progress bar is
 never used. Replaying an MIS trade to or past the square-off (15:12 CAS,
 15:25 other) prints a note.
 
+## How sure, and how realistic
+
+- **Realistic fills** (`--slippage-bps`, default 5): next to the plan's own net R (fills exactly at the
+  stop and the target) it prints the net R when every fill pays that slippage against you and a bar that
+  opens below the stop fills at its open, with the share of replays that gapped through the stop and the
+  worst single result. The history line gets the same figure. Plan on this one.
+- **How sure** (`--boots`, default 100; 0 = off): the 10,000 replays measure the last 60 sessions very
+  precisely, but they are only 60 sessions. The session bootstrap resamples which sessions are in the pool
+  100 times and reruns a shorter replay on each; the line "Positive / Negative / Inconclusive at 90 %"
+  gives the range of net R and of target-first. The history's target rate gets a Wilson interval. The
+  interval is written to `mc.ci` in `trader-in/timemachine.json`; india-risk (`require_evidence`) and
+  india-budget (`negative_evidence_risk_pct`) read its lower end.
+- **Block draws** (`--block N`, default 1): draws runs of N consecutive bars from one past session, so
+  momentum and mean reversion inside a session survive; compare `--block 6` with the default.
+- **Breakeven** (from `plan["manage"]`, written by `exit.py plan --breakeven-at 1R`): a "Managed" line
+  replays moving the stop to the entry once the trigger trades: its net R and the share of replays that
+  scratch.
+
 ## Steps
 
 1. Make sure `trader-in/plan.json` is today's plan from `/india-exit`. If

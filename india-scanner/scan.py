@@ -158,6 +158,9 @@ SETUPS = [
     ("oversold_bounce", "oversold bounce"),
 ]
 LABEL = dict(SETUPS)
+# the price an india-entry "level" watch closes above, per daily setup (oversold has none: it is not a breakout)
+LEVEL_OF = {"breakout_20d": "high20", "bull_flag": "high5", "reclaim_ma20": "ma20"}
+WEAK_BREAK_PCT = 0.1     # an ORB close under 0.1 % through the range high is weak
 
 
 class ScanError(Exception):
@@ -890,7 +893,7 @@ def find_setups(closes):
         tags.append("oversold")
     if r_prev is not None and r_prev < 30 and last > c[-2]:
         tags.append("oversold_bounce")
-    return tags, {"rsi": r, "rsi_prev": r_prev, "high20": hi20, "ma20": ma20,
+    return tags, {"rsi": r, "rsi_prev": r_prev, "high20": hi20, "ma20": ma20, "high5": max(c[-5:]),
                   "run_pct": run * 100, "range5_pct": rng5 * 100}
 
 
@@ -952,6 +955,12 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume, min_turnover=0, me
                  "volume": int(vol) if vol is not None else None, "series": series,
                  "intraday": series not in T2T}
             h.update(band_fields(closes[-1], closes[-2], band))  # did it close near the day's upper circuit?
+            # for india-entry's watchlist: the first setup with a level, and the price to close above
+            lead = next((t for t in tags if t in LEVEL_OF), None)
+            h["setup"] = lead or tags[0]
+            if lead:
+                lv = nums[LEVEL_OF[lead]]
+                h["level"] = float(round_to_tick(max(lv, closes[-1]) if lead == "bull_flag" else lv, "up"))
             h.update(rule_fields(_cas(meta, k), to_ist(now_utc).date()))
             hits.append(h)
     hits.sort(key=lambda h: (-(h["price"] * (h["volume"] or 0)), h["symbol"]))  # most rupees traded first
@@ -970,7 +979,7 @@ def session_bars(series, day, cutoff, close=CLOSE):
     """5-minute bars of `day` that are complete at `cutoff` (naive IST), on the grid, with a close,
     before `close` (15:15 for a CAS stock: the 15:15-15:35 closing auction is not continuous trading)."""
     out = {}
-    hs, ls, v = series.get("h"), series.get("l"), series.get("v")
+    hs, ls, v, os_ = series.get("h"), series.get("l"), series.get("v"), series.get("o")
     for i, ts in enumerate(series["t"]):
         c = series["c"][i]
         if c is None:
@@ -985,7 +994,8 @@ def session_bars(series, day, cutoff, close=CLOSE):
         out[t] = {"start": t, "c": float(c),
                   "h": None if not hs or hs[i] is None else float(hs[i]),
                   "l": None if not ls or ls[i] is None else float(ls[i]),
-                  "v": (v[i] or 0) if v else 0}
+                  "v": (v[i] or 0) if v else 0,
+                  "o": None if not os_ or os_[i] is None else float(os_[i])}
     return [out[k] for k in sorted(out)]
 
 
@@ -1044,8 +1054,27 @@ def orb_hit(bars, n_range):
                     "bar_start": b["start"].strftime("%H:%M"),
                     "bar_index": int((b["start"] - slot(b["start"].date(), 0)).total_seconds() // (BAR_MIN * 60)),
                     "or_high": round(oh, 2), "or_low": round(ol, 2),
-                    "pct_over": round((b["c"] / oh - 1) * 100, 2), "_t": closes_at}
+                    "pct_over": round((b["c"] / oh - 1) * 100, 2), "_t": closes_at,
+                    "or_width_pct": round((oh - ol) / ol * 100, 2) if ol else None,
+                    "close_in_bar": round((b["c"] - b["l"]) / (b["h"] - b["l"]), 2) if b["h"] > b["l"] else None,
+                    "_open": bars[0].get("o")}
     return None
+
+
+def orb_quality(h, gap_pct):
+    """One number to rank ORB hits by how clean the break is (higher is cleaner), with its parts:
+    + the close's place in its bar (0 at the low, 1 at the high)
+    + how far it closed through the range high, capped at 1 %
+    - 0.25 for each % the opening range is wider than 2 % (a wide range puts the stop far away)
+    - 0.25 for each % the gap from yesterday's close is beyond 2 % (gaps fade more often)
+    WEAK under 0.1 % through."""
+    cib = h.get("close_in_bar")
+    score = (cib if cib is not None else 0.5) + min(max(h["pct_over"], 0), 1.0)
+    if h.get("or_width_pct") is not None:
+        score -= 0.25 * max(0.0, h["or_width_pct"] - 2.0)
+    if gap_pct is not None:
+        score -= 0.25 * max(0.0, abs(gap_pct) - 2.0)
+    return round(score, 3), h["pct_over"] < WEAK_BREAK_PCT
 
 
 def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
@@ -1087,7 +1116,7 @@ def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
 
 
 def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume=0, confirm=None,
-             max_confirm=None, meta=None, broker=None):
+             max_confirm=None, meta=None, broker=None, rank="time"):
     """stage1 = {key: series} with closes (spark or v8). confirm(key) -> series with highs/lows
     (None = use the stage-1 series). With confirm and max_confirm, only the max_confirm most
     traded candidates (price x volume so far) are confirmed; the rest are counted as unconfirmed.
@@ -1150,11 +1179,18 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
             if pc is None and s_full is not s:
                 pc = prev_close(s, day)
             rec.update(band_fields(h["price"], pc, band))
+            op = rec.pop("_open", None)
+            rec["gap_pct"] = round((op / pc - 1) * 100, 2) if op and pc else None
+            rec["quality"], rec["weak"] = orb_quality(rec, rec["gap_pct"])
+            rec["setup"], rec["level"] = "orb", h["or_high"]
             rec["series"] = series
             rec.update(rule_fields(_cas(meta, k), day))
             rec["source"] = "broker" if k in broker else "yahoo"
             hits.append(rec)
-    hits.sort(key=lambda x: (x["_t"], x["symbol"]))
+    if rank == "quality":
+        hits.sort(key=lambda x: (-x["quality"], x["_t"], x["symbol"]))
+    else:
+        hits.sort(key=lambda x: (x["_t"], x["symbol"]))
     for h in hits:
         del h["_t"]
     counts["hits"] = len(hits)
@@ -1612,7 +1648,7 @@ def cmd_orb(a):
     for k in broker:
         (failed or {}).pop(k, None)
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, a.min_price, a.min_volume, confirm,
-                                     a.max_confirm, meta, set(broker))
+                                     a.max_confirm, meta, set(broker), a.rank)
     annotate_ltp(hits, a.broker_ltp)
     failed = dict(failed or {})
     failed.update(failed2)
@@ -1647,9 +1683,13 @@ def cmd_orb(a):
         print("%d of %s charts closed above their opening-range high by %s:"
               % (len(hits), ("the %s checked" % _count(counts["confirmed"])) if counts["unconfirmed"]
                  else _count(counts["scanned"]), clock_label(cutoff)))
+        if a.rank == "quality":
+            print("Cleanest break first (--rank quality: close in its bar, % through, range width, gap):")
         for h in hits[:a.show]:
-            print("  %8s  %-11s %12s  range %s to %s  %+.2f%% over%s" % (
+            print("  %8s  %-11s %12s  range %s to %s  %+.2f%% over  range %s%%%s  q %.2f%s%s" % (
                 h["at"], h["symbol"], inr(h["price"]), _p(h["or_low"]), _p(h["or_high"]), h["pct_over"],
+                _n(h.get("or_width_pct")), ("  gap %+.2f%%" % h["gap_pct"]) if h.get("gap_pct") is not None else "",
+                h["quality"], "  WEAK" if h.get("weak") else "",
                 _flags(h) + ("  (broker candles)" if h.get("source") == "broker" else "")))
         if len(hits) > a.show:
             print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
@@ -1719,6 +1759,8 @@ def main(argv=None):
     p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
                    help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
     p.add_argument("--at", help="cut the clock at this India time, HH:MM")
+    p.add_argument("--rank", choices=["time", "quality"], default="time",
+                   help="order the hits by break time (default) or by break quality")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 14:45)")
     p.add_argument("--broker-bars", metavar="FILE", action="append",
                    help="a broker historical-data output, e.g. Kite's get_historical_data, saved verbatim as <SYMBOL>-5minute-<date>.json (repeatable)")

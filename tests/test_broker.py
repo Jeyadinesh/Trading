@@ -143,6 +143,7 @@ class Flow(unittest.TestCase):
         self.state = os.path.join(self.d, "state", "broker.json")
         self.pf = os.path.join(self.d, "portfolio.json")
         self.none = os.path.join(self.d, "none")
+        self.reconcile = os.path.join(self.d, "state", "reconcile.json")
 
     def tearDown(self):
         shutil.rmtree(self.d)
@@ -153,6 +154,10 @@ class Flow(unittest.TestCase):
         c["paper"] = False
         with open(self.cfg, "w") as fh:
             json.dump(c, fh)
+        # a live entry needs today's clean broker check (ticket.py reconcile) before india-risk passes it
+        os.makedirs(os.path.dirname(self.reconcile), exist_ok=True)
+        with open(self.reconcile, "w") as fh:
+            json.dump({"date": "2026-10-19", "at": "2026-10-19T09:45:00+05:30", "problems": []}, fh)
 
     def args(self, *extra, **kw):
         return list(extra) + ["--orders", self.orders, "--config", self.cfg, "--risk", self.risk,
@@ -162,7 +167,8 @@ class Flow(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
                                "--prices", self.none, "--state", self.state, "--sec-list", self.none,
-                               "--holidays", self.none, "--now", now, "--out", self.risk])
+                               "--holidays", self.none, "--now", now, "--out", self.risk,
+                               "--reconcile", self.reconcile, "--events", self.none, "--evidence", self.none])
 
     def state_doc(self):
         with open(self.state) as fh:
@@ -236,6 +242,8 @@ class Flow(unittest.TestCase):
         self.assertIn('"order_type": "SL-M"', text)
         self.assertIn('"trigger_price": 1215.3', text)
         self.assertIn("cancel_order", text)
+        self.assertIn("exit_mode stop-only", text)                     # config.example: no target leg at Kite
+        self.assertNotIn('"order_type": "LIMIT"', text)
         st = self.state_doc()
         self.assertEqual([r["status"] for r in st["orders"]], ["approved", "placed", "filled"])
         self.assertEqual(st["orders"][1]["broker_order_id"], "261019000123")
@@ -356,3 +364,111 @@ class Flow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Enhancements(unittest.TestCase):
+    """Stop-only exits, reconcile (orphan legs), the kill switch, the journal and paper-run."""
+    setUp, tearDown, live, args = Flow.setUp, Flow.tearDown, Flow.live, Flow.args
+    run_risk, state_doc, portfolio = Flow.run_risk, Flow.state_doc, Flow.portfolio
+
+    def candles(self, rows):
+        return [{"date": "2026-10-19T%s:00+05:30" % t, "open": o, "high": h, "low": l, "close": c, "volume": 1}
+                for t, o, h, l, c in rows]
+
+    def write(self, name, doc):
+        path = os.path.join(self.d, name)
+        with open(path, "w") as fh:
+            json.dump(doc, fh)
+        return path
+
+    def test_show_in_stop_only_mode_has_no_target_leg(self):
+        self.run_risk()
+        text = run(self.args("show", "--index", "1"))[1]
+        self.assertIn('"order_type": "SL-M"', text)
+        self.assertNotIn('"order_type": "LIMIT"', text)
+        self.assertIn("exit_mode stop-only", text)
+        with open(self.cfg) as fh:
+            c = json.load(fh)
+        c["exit_mode"] = "both"
+        with open(self.cfg, "w") as fh:
+            json.dump(c, fh)
+        self.assertIn('"order_type": "LIMIT"', run(self.args("show", "--index", "1"))[1])
+
+    def test_reconcile_finds_an_orphan_stop_leg(self):
+        pos = self.write("pos.json", {"net": [{"tradingsymbol": "RELIANCE", "product": "MIS", "quantity": 0}],
+                                      "day": []})
+        ords = self.write("ords.json", [
+            {"order_id": "1", "tradingsymbol": "RELIANCE", "transaction_type": "SELL", "order_type": "SL-M",
+             "product": "MIS", "quantity": 30, "trigger_price": 1215.3, "status": "TRIGGER PENDING", "tag": "indiabudget"},
+            {"order_id": "2", "tradingsymbol": "RELIANCE", "transaction_type": "SELL", "order_type": "LIMIT",
+             "product": "MIS", "quantity": 30, "price": 1240.3, "status": "COMPLETE"}])
+        out = os.path.join(self.d, "state", "reconcile.json")
+        code, text, _ = run(["reconcile", "--positions", pos, "--kite-orders", ords, "--portfolio", self.none,
+                             "--out", out, "--now", "2026-10-19 11:00"])
+        self.assertEqual(code, 1)
+        self.assertIn("orphan: SL-M MIS SELL 30 RELIANCE (trigger 1215.30, order 1", text)
+        self.assertIn('cancel_order with exactly: {"variety": "regular", "order_id": "1"}', text)
+        with open(out) as fh:
+            doc = json.load(fh)
+        self.assertEqual((doc["date"], len(doc["problems"])), ("2026-10-19", 1))
+        # the risk check now blocks a live entry until it is clean
+        self.live()
+        with open(self.reconcile, "w") as fh:
+            json.dump(doc, fh)
+        self.assertEqual(self.run_risk(now="2026-10-19 11:05"), 1)
+        pos2 = self.write("pos2.json", {"data": {"net": [{"tradingsymbol": "RELIANCE", "product": "MIS",
+                                                         "quantity": 30}]}})
+        code, text, _ = run(["reconcile", "--positions", pos2, "--kite-orders", ords, "--out", out,
+                             "--portfolio", self.none, "--now", "2026-10-19 11:00"])
+        self.assertEqual(code, 0)
+        self.assertIn("no exit leg is left on a flat position", text)
+
+    def test_panic_cancels_legs_and_writes_one_sell_per_mis_position(self):
+        pos = self.write("pos.json", {"net": [{"tradingsymbol": "RELIANCE", "product": "MIS", "quantity": 30},
+                                              {"tradingsymbol": "TCS", "product": "MIS", "quantity": 10},
+                                              {"tradingsymbol": "INFY", "product": "CNC", "quantity": 5}]})
+        ords = self.write("ords.json", [{"order_id": "9", "tradingsymbol": "RELIANCE", "transaction_type": "SELL",
+                                         "order_type": "SL-M", "product": "MIS", "quantity": 30,
+                                         "status": "TRIGGER PENDING"}])
+        code, text, _ = run(["panic", "--positions", pos, "--kite-orders", ords, "--orders", self.orders,
+                             "--config", self.cfg, "--now", "2026-10-19 11:00"])
+        self.assertEqual(code, 0)
+        self.assertIn('cancel_order with exactly: {"variety": "regular", "order_id": "9"}', text)
+        with open(self.orders) as fh:
+            tickets = json.load(fh)["orders"]
+        self.assertEqual([(t["tradingsymbol"], t["quantity"], t["order_type"]) for t in tickets],
+                         [("RELIANCE", 30, "MARKET"), ("TCS", 10, "MARKET")])        # CNC is left alone
+
+    def test_paper_run_fills_the_stop_from_bars_and_the_journal_scores_it(self):
+        self.run_risk()
+        run(self.args("approve", "--index", "1", "--reply", "yes", "--portfolio", self.pf))
+        bars = self.write("bars.json", self.candles([
+            ("09:45", 1222.0, 1228.0, 1221.5, 1227.8), ("09:50", 1227.8, 1231.0, 1224.0, 1226.0),
+            ("09:55", 1226.0, 1226.5, 1214.0, 1216.0), ("10:00", 1216.0, 1242.0, 1215.0, 1241.0)]))
+        code, text, _ = run(self.args("paper-run", "--index", "1", "--bars", bars, "--portfolio", self.pf,
+                                      "--fo-list", self.none, now="2026-10-19 10:10"))
+        self.assertEqual(code, 0)
+        self.assertIn("PAPER STOP: SELL 30 RELIANCE at 1215.30, bar of 09:55 IST", text)
+        self.assertEqual(self.portfolio()["positions"], [])
+        code, text, _ = run(["journal", "--state", self.state, "--now", "2026-10-19 15:30"])
+        self.assertEqual(code, 0)
+        self.assertIn("RELIANCE", text)
+        self.assertIn("-1.10R", text)                                # -₹375 - charges on ₹12.50 x 30
+        self.assertIn("1 trade: 0 won", text)
+        doc = json.loads(run(["journal", "--state", self.state, "--now", "2026-10-19 15:30", "--json"])[1])
+        self.assertEqual(doc["trades"][0]["exit"], "stop")
+        self.assertEqual(doc["trades"][0]["setup"], "orb")
+        self.assertEqual(run(self.args("paper-run", "--index", "1", "--bars", bars, "--portfolio", self.pf,
+                                       "--fo-list", self.none, now="2026-10-19 10:10"))[0], 1)   # nothing open
+
+    def test_simulate_exit_rules(self):
+        bars = ticket.parse_bars(self.candles([("10:00", 100.0, 101.0, 99.0, 100.5), ("10:05", 98.0, 99.0, 97.0, 98.5),
+                                               ("10:10", 99.0, 110.0, 90.0, 100.0)]))
+        start = bars[0]["t"]
+        self.assertEqual(ticket.simulate_exit(bars, start, 98.5, 105.0, None)[:2], ("stop", 98.0))  # gap: the open
+        self.assertEqual(ticket.simulate_exit(bars, start, 89.0, 105.0, None)[:2], ("target", 105.0))
+        self.assertEqual(ticket.simulate_exit(bars, start, 80.0, 120.0, bars[1]["t"])[:2], ("flat-by", 98.0))
+        self.assertEqual(ticket.simulate_exit(bars, start, 80.0, 120.0, None)[0], None)
+        lo, hi = ticket.wilson(14, 24)
+        self.assertAlmostEqual(lo, 0.418, places=2)
+        self.assertAlmostEqual(hi, 0.73, places=2)

@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout, redirect_stderr
@@ -22,6 +23,10 @@ CONTRACT_CFG = {
     "product": "MIS", "exchange": "NSE", "broker": "zerodha", "paper": True, "blocked": [],
     "allow_options": False, "allow_margin": False, "allow_short": False,
     "cas_symbols_extra": [], "non_cas_symbols": [],
+    "daily_loss_mode": "realized", "max_consecutive_losses": 2, "cooldown_after_loss_min": 15,
+    "no_reentry_after_stop": True, "slippage_bps": 0, "max_chase_r": 0.1, "exit_mode": "stop-only",
+    "require_reconcile_live": True, "block_on_results_day": True, "require_evidence": False,
+    "min_evidence_r": 0.0, "negative_evidence_risk_pct": 50, "allow_unverified_calendar": False,
 }
 SHARED = os.path.join(FIX, "shared")
 FO = os.path.join(SHARED, "fo_mktlots-2026-10-23.csv")
@@ -356,3 +361,70 @@ class WeightsMode(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Enhancements(unittest.TestCase):
+    """Sizing to what is left of the day, the evidence limit, slippage, the losing-streak refusal, --limit max."""
+
+    def fills(self, *rows):
+        out = []
+        for sym, buy, sell, ml in rows:
+            out.append({"symbol": sym, "side": "buy", "status": "placed", "kind": "entry", "date": TODAY,
+                        "max_loss": ml})
+            out.append({"symbol": sym, "side": "buy", "status": "filled", "qty": 10, "price": buy, "date": TODAY})
+            if sell is not None:
+                out.append({"symbol": sym, "side": "sell", "status": "filled", "qty": 10, "price": sell, "date": TODAY})
+        return {"orders": out}
+
+    def test_day_state_realized_and_streak(self):
+        d = size.day_state(self.fills(("TCS", 2500.0, 2440.0, 400), ("INFY", 1500.0, None, 300)), TODAY,
+                           cfg(daily_loss_mode="realized"))
+        self.assertEqual(d["trades"], 1)
+        self.assertLess(d["realized"], -600)
+        self.assertEqual(d["open_risk"], 300)                     # INFY still open
+        self.assertEqual(d["streak"], 1)
+        self.assertAlmostEqual(d["used"], -d["realized"] + 300, places=2)
+        self.assertEqual(size.day_state(self.fills(("TCS", 2500.0, 2440.0, 400)), TODAY, cfg(daily_loss_mode="committed"))["used"], 400)
+
+    def test_the_order_is_sized_to_what_is_left_of_the_day(self):
+        day = {"used": 1200.0, "realized": -1200.0, "open_risk": 0, "committed": 1200, "streak": 1, "trades": 1,
+               "mode": "realized"}
+        s = size.size_trade(plan(), cfg(), today=TODAY, day=day)
+        self.assertEqual(s["bound_by"], "day left")
+        self.assertLessEqual(s["max_loss"], 300.0)
+        self.assertEqual(s["qty"], 21)                            # ₹300 left: 21 x 12.50 + charges fits, 22 not
+        s = size.size_trade(plan(), cfg(), today=TODAY, day=dict(day, used=1500.0))
+        self.assertIn("does not cover one share", s["refusal"])
+        s = size.size_trade(plan(), cfg(), today=TODAY, day=dict(day, streak=2))
+        self.assertIn("2 losing trades in a row", s["refusal"])
+
+    def test_negative_evidence_cuts_the_max_loss(self):
+        s = size.size_trade(plan(), cfg(), today=TODAY, evidence=(-0.21, "the lower end ... (-0.210)"))
+        self.assertEqual(s["bound_by"], "evidence")
+        self.assertLessEqual(s["max_loss"], 250.0)
+        self.assertEqual(s["qty"], 18)
+        same = size.size_trade(plan(), cfg(), today=TODAY, evidence=(0.05, "positive"))
+        self.assertEqual(same["qty"], 30)
+        p = plan()
+        tm = {"plan": {"symbol": p["symbol"], "entry": p["entry"], "stop": p["stop"], "target": p["target"]},
+              "mc": {"avg_R_net": -0.058, "ci": {"avg_R_net": [-0.2, 0.08]}}}
+        self.assertEqual(size.evidence_r(tm, p)[0], -0.2)
+        self.assertIsNone(size.evidence_r(dict(tm, plan=dict(tm["plan"], stop=1200)), p)[0])
+
+    def test_slippage_is_counted_in_the_max_loss(self):
+        s = size.size_trade(plan(), cfg(slippage_bps=5, max_position_pct=100, max_order_inr=100000), today=TODAY)
+        # 36 shares fit without slippage; with 5 bps in and out each share costs ~₹1.22 more at the stop
+        self.assertEqual(s["limits"][0]["shares"], 33)
+        self.assertLessEqual(s["max_loss"], 500.0)
+
+    def test_limit_max_is_the_chase_cap(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        code, text, _ = run(["--plan", PLAN, "--config", CFG, "--now", TODAY + " 09:50", "--limit", "max",
+                             "--write", os.path.join(d, "orders.json"), "--portfolio", os.path.join(d, "none"),
+                             "--state", os.path.join(d, "none"), "--evidence", os.path.join(d, "none"), "--fo-list", FO])
+        # entry 1227.80 + 0.1 x 12.50 = 1229.05, down to the 0.10 tick = 1229.00; sized and priced there, so the
+        # 1R plan's reward:risk drops to 0.82 and the order is refused honestly instead of chased
+        self.assertIn("Sized at 1229.00 (your limit price)", text)
+        self.assertIn("reward:risk 0.82", text)
+        self.assertEqual(code, 1)

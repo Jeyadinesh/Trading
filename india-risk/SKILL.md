@@ -127,6 +127,45 @@ another day, a LIVE account, a quantity
 sent as text, a stop that lives only in the plan, a price too old to use, a
 missing security list or previous close, a year with no holiday list.
 
+## Day limits, breakers and gates
+
+These run on every NEW entry; a sell that only closes what you hold is never blocked by them.
+
+- **Daily loss, realized** (`"daily_loss_mode": "realized"`, the example config): the day's real losses
+  (today's fills in `trader-in/state/broker.json`, matched oldest lot first, net of charges) plus the
+  max loss still at risk in open positions plus this order must fit `max_daily_loss_inr`. A winner frees
+  room; a loss that has already hit the limit blocks with `realized:`. `"committed"` (the default when the
+  key is missing) keeps the old rule: every entry placed today counts its full max loss, win or lose.
+- **Losing streak** `max_consecutive_losses` (example 2): that many losing trades in a row today, no more
+  entries today (`streak:`).
+- **Cooldown** `cooldown_after_loss_min` (example 15): after a losing trade, no entry until that many
+  minutes have passed (`cooldown:`).
+- **No re-entry** `no_reentry_after_stop` (example true): a symbol that already lost today is done for
+  the day (`re-entry:`).
+- **Slippage** `slippage_bps` (0 by default; 5 is a fair start for liquid NSE stocks): that many basis
+  points on the entry and on the stop fill are added to the max loss, so the size and the limits allow
+  for a stop that fills worse than its trigger.
+- **Live reconcile gate** `require_reconcile_live` (true): a LIVE entry needs
+  `trader-in/state/reconcile.json` from `ticket.py reconcile`, from today, under
+  `reconcile_max_age_min` (30) minutes old, with no problems. An orphan SL-M SELL left from an earlier
+  trade can sell shares you no longer hold and open a short; this check stops a new entry until it is
+  cancelled. Paper is not gated.
+- **Event gate** (`--events`, default `trader-in/events.json`, written by
+  `results.py --events` in /india-analyst, and by you): a row
+  `{"symbol", "date", "type", "note"}` with type `asm`, `gsm`, `fo_ban`, `surveillance` or `suspended` on
+  the plan's day blocks the entry (`event:`); `results` or `board_meeting` on the day blocks a day trade
+  when `block_on_results_day` is true, and a CNC hold with one in the next `event_lookahead_days` (3)
+  gets a warning.
+- **Evidence gate** (`--evidence`, default `trader-in/timemachine.json`): when the time-machine run
+  matches this plan (same symbol, day, entry, stop, target), a negative result is a warning; with
+  `require_evidence` true, an entry is blocked unless the lower end of its 90 % interval on net average
+  R (or the net average R) is at least `min_evidence_r` (`evidence:`).
+- **Calendar**: with no NSE holiday list for the year (2027 until NSE publishes it and it is cached in
+  `trader-in/holidays.json`), the entry window blocks: the day may be a holiday. Set
+  `allow_unverified_calendar` true only after checking nseindia.com yourself.
+
+`--events none`, `--reconcile none` and `--evidence none` skip a file.
+
 ## Session rules: the closing auction (CAS)
 
 Since **2026-08-03** NSE runs a closing auction session (CAS, 15:15-15:35) for stocks that have F&O

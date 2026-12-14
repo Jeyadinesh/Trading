@@ -90,6 +90,14 @@ python3 "${CLAUDE_SKILL_DIR}/results.py" --help
   none is announced. When a board met but NSE's list does not have the
   numbers yet, it says so: read the "Outcome of Board Meeting" announcement.
 
+## Event calendar for india-risk
+
+`results.py RELIANCE HDFCBANK --events` writes every upcoming board meeting from NSE's event calendar to
+`trader-in/events.json`: `{"symbol", "date", "type", "note"}`, type `results` when the purpose mentions
+results, else `board_meeting`. Rows other tools or the user added (`asm`, `gsm`, `fo_ban`, ...) are kept;
+india-analyst's own past rows are dropped. india-risk reads the file: no day trade on a results day, and a
+warning for a CNC hold across one.
+
 ## Steps
 
 1. Run it for the companies in question (or the symbols on

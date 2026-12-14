@@ -591,6 +591,54 @@ def next_results(result, events, today):
             "(companies give at least 2 working days' notice)." % (nxt.isoformat(), due.isoformat()))
 
 
+def event_rows(symbol, events, today):
+    """NSE's board-meeting calendar -> rows for trader-in/events.json, which india-risk reads: a results
+    meeting is type "results" (risk blocks a day trade that day and warns on a hold across it), any other
+    board meeting is "board_meeting". Only today and later."""
+    out = []
+    for e in events or []:
+        d = _d(e.get("date"))
+        if not d or d.date() < today:
+            continue
+        purpose = str(e.get("purpose") or "").strip()
+        out.append({"symbol": symbol.upper(), "date": d.date().isoformat(),
+                    "type": "results" if re.search(r"result", purpose, re.I) else "board_meeting",
+                    "note": purpose or "board meeting", "source": "NSE event calendar",
+                    "added_by": "india-analyst"})
+    out.sort(key=lambda r: r["date"])
+    return out
+
+
+def merge_events(path, symbols, rows, today):
+    """Write india-analyst's rows for these symbols into path, keeping every row another tool or the user
+    added (asm, gsm, fo_ban, ...), and dropping india-analyst's own rows that are already past."""
+    doc = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError:
+            raise ResultsError("%s is not valid JSON: fix or remove it" % path)
+    old = doc.get("events") if isinstance(doc, dict) else doc
+    mine = {s.upper() for s in symbols}
+    keep = []
+    for r in old or []:
+        if not isinstance(r, dict):
+            continue
+        ours = r.get("added_by") == "india-analyst"
+        if ours and (str(r.get("symbol", "")).upper() in mine or str(r.get("date", "")) < today.isoformat()):
+            continue
+        keep.append(r)
+    allrows = sorted(keep + rows, key=lambda r: (str(r.get("date")), str(r.get("symbol"))))
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"as_of": today.isoformat(), "events": allrows}, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    return len(allrows)
+
+
 def transcripts(rows, limit=4):
     """Concall transcript / recording / presentation announcements, newest first."""
     out = []
@@ -749,10 +797,13 @@ def report(fetcher, symbol, quarters=6, basis="consolidated", cache=None, events
         notes.append("bank: total income, NII and operating profit before provisions replace "
                      "revenue and EBITDA.")
     nxt = None
+    upcoming = []
     if events:
         try:
             ev = fetcher.json(EVENTS_URL % sym, "events-%s.json" % symbol)
-            nxt = next_results(result, ev if isinstance(ev, list) else ev.get("data", []), today)
+            evl = ev if isinstance(ev, list) else ev.get("data", [])
+            nxt = next_results(result, evl, today)
+            upcoming = event_rows(symbol, evl, today)
         except ResultsError as exc:
             if not (fetcher.offline and "no file" in str(exc)):
                 notes.append("event calendar: %s" % exc)
@@ -769,7 +820,7 @@ def report(fetcher, symbol, quarters=6, basis="consolidated", cache=None, events
                 notes.append("no concall transcript filed on NSE in the last 120 days.")
         except ResultsError as exc:
             notes.append("announcements: %s" % exc)
-    return {"result": result, "notes": notes, "transcripts": tr}
+    return {"result": result, "notes": notes, "transcripts": tr, "events": upcoming}
 
 
 def main(argv=None):
@@ -785,8 +836,12 @@ def main(argv=None):
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--offline", metavar="DIR")
     ap.add_argument("--today", help="YYYY-MM-DD, for reproducible runs")
+    ap.add_argument("--events", nargs="?", const="trader-in/events.json", metavar="FILE",
+                    help="write upcoming results / board meetings for india-risk (default trader-in/events.json)")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    if args.events and args.no_events:
+        ap.error("--events needs NSE's event calendar: drop --no-events")
     if not args.symbols:
         ap.print_help()
         return 2
@@ -795,6 +850,7 @@ def main(argv=None):
     cache = load_cache(args.cache) if use_cache else None
     today = _dt.date.fromisoformat(args.today) if args.today else None
     results, rows, failed = [], [], 0
+    ev_rows, ev_syms = [], []
     for raw in args.symbols:
         symbol, exch = parse_symbol(raw)
         if re.match(r"^\d{6}$", symbol):
@@ -810,6 +866,8 @@ def main(argv=None):
             failed += 1
             continue
         res = rep["result"]
+        ev_rows += rep.get("events") or []
+        ev_syms.append(symbol)
         results.append({"symbol": symbol, "exchange": exch, "result": res,
                         "changes": changes(res), "notes": rep["notes"],
                         "transcripts": rep["transcripts"]})
@@ -825,6 +883,11 @@ def main(argv=None):
             json.dump(cache, fh)
     if args.json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
+    if args.events and ev_syms:
+        n = merge_events(args.events, ev_syms, ev_rows, today or _dt.datetime.now(IST).date())
+        if not args.json:
+            print("wrote %s (%d upcoming for %s; %d rows in all): india-risk blocks a day trade on a results "
+                  "day" % (args.events, len(ev_rows), ", ".join(ev_syms), n))
     if args.metrics and rows:
         existing = {}
         if os.path.isfile(args.metrics):

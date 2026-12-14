@@ -187,6 +187,17 @@ is missing, asks NSE's holiday API (with a cookie from nseindia.com) and
 caches the answer. If that fails it says so and treats only weekends as
 closed.
 
+### Ranking the breaks and handing them to india-entry
+
+Every ORB hit carries `or_width_pct` (the range's height), `close_in_bar` (0 = closed at the bar's low,
+1 = at its high), `gap_pct` (the open against yesterday's close), `quality` and `weak` (under 0.1 %
+through the range high). `quality` = close_in_bar + the % through (capped at 1) − 0.25 for each % the
+range is wider than 2 % − 0.25 for each % the gap is beyond 2 %. `orb --rank quality` lists the cleanest
+first; the default is by time. Daily hits carry `setup` and, for a breakout, a flag or a reclaim, the
+`level` to close above (the 20-day closing high, the flag's high, the 20-day average, on the tick), so
+`entry.py watchlist --setup level` watches them with no typing. ORB hits carry `setup: "orb"` and
+`level` = the range high.
+
 ## Data and limits
 
 - Yahoo's chart and spark endpoints are free, unofficial and can lag (NSE data

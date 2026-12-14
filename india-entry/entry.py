@@ -72,6 +72,7 @@ import gzip
 import http.cookiejar
 import io
 import json
+import math
 import os
 import re
 import sys
@@ -90,6 +91,8 @@ SETTLE = 60      # seconds a closed bar may wait for Yahoo's data to catch up
 HOSTS = ("query1", "query2")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"no_entries_before": "09:30", "no_entries_after": "14:45"}
+EXTRA_DEFAULTS = {"max_chase_pct": 0.2, "require_vwap": False}   # numbers and flags (DEFAULTS are times)
+WEAK_PCT = 0.1        # a close under 0.1 % through the level is a WEAK break: one tick of noise can undo it
 EPOCH = datetime.datetime(1970, 1, 1)
 IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
@@ -793,7 +796,7 @@ def prev_session_close(chart, day):
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None, cas=None):
+             min_volume_x=None, cfg=None, cas=None, require_vwap=False, max_chase_pct=None):
     """Pure function: the setup's status at now_utc from one session's bars."""
     cfg = cfg or dict(DEFAULTS)
     if interval not in INTERVALS:
@@ -911,6 +914,12 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             if min_volume_x and (vx is None or vx < min_volume_x):
                 thin.append(b)
                 continue
+            if require_vwap:
+                vw = session_vwap(bars, b["slot"])
+                if vw is not None and b["c"] <= vw:
+                    b["_under_vwap"] = vw
+                    thin.append(b)
+                    continue
             trig = b
             break
     last = bars[-1] if bars else None
@@ -925,7 +934,12 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
                           "bar_index": trig["slot"], "price": r2(trig["c"]), "close": trig["c"],
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1))}
+        res["trigger"]["quality"] = break_quality(trig, lvl, session_vwap(bars, trig["slot"]))
+        if max_chase_pct is not None and max_chase_pct >= 0:
+            res["trigger"]["max_entry"] = floor_tick(trig["c"] * (1 + max_chase_pct / 100.0))
+            res["trigger"]["max_chase_pct"] = max_chase_pct
         res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
+        stale_check(res)
         if dt and utc_of(dt) < ist_to_utc(trig["end"]):
             res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick or two"
                                 % to_ist(utc_of(dt)).strftime("%H:%M:%S"))
@@ -943,7 +957,10 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
                        if local >= close_dt else ""))
         return res
     res["phase"] = "open"
-    if last["c"] > lvl and last in thin:
+    if last["c"] > lvl and last in thin and last.get("_under_vwap") is not None:
+        res["reason"] = "the %s bar closed above at %s but under the session VWAP %s (--require-vwap)" % (
+            short(last["et"]), inr(last["c"]), inr(last["_under_vwap"]))
+    elif last["c"] > lvl and last in thin:
         res["reason"] = "the %s bar closed above at %s but on %.2fx the range's volume, under your %.2fx" % (
             short(last["et"]), inr(last["c"]), last["v"] / avg_vol if avg_vol else 0, min_volume_x)
     elif last["c"] > lvl and last["end"] < before:
@@ -956,6 +973,56 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             "the range high %s" % inr(lvl) if setup == "orb" else "the level %s" % inr(lvl),
             100.0 * (last["c"] / lvl - 1))
     return res
+
+
+def tick_size(price):
+    """NSE tick size by price band (from Apr 15 2025), as india-exit."""
+    for top, t in ((250, 0.01), (1000, 0.05), (5000, 0.10), (10000, 0.50), (20000, 1.00)):
+        if price < top:
+            return t
+    return 5.00
+
+
+def floor_tick(price):
+    t = tick_size(price)
+    return round(math.floor(price / t + 1e-9) * t, 2)
+
+
+def session_vwap(bars, upto_slot):
+    """The volume-weighted average of the typical price (h + l + c) / 3 over the session's closed bars up to and
+    including upto_slot. None when the bars carry no volume (Yahoo books 0 on many NSE bars)."""
+    num = den = 0.0
+    for b in bars:
+        if b["slot"] > upto_slot or b["v"] <= 0:
+            continue
+        num += b["v"] * (b["h"] + b["l"] + b["c"]) / 3.0
+        den += b["v"]
+    return (num / den) if den > 0 else None
+
+
+def break_quality(b, lvl, vwap):
+    """How convincing the trigger bar's close above the level is."""
+    rng = b["h"] - b["l"]
+    over = 100.0 * (b["c"] / lvl - 1)
+    return {"close_through_pct": r2(over), "weak": over < WEAK_PCT,
+            "close_in_bar": r2((b["c"] - b["l"]) / rng) if rng > 0 else None,
+            "bar_range_pct": r2(100.0 * rng / lvl), "vwap": r2(vwap) if vwap is not None else None,
+            "above_vwap": (b["c"] > vwap) if vwap is not None else None}
+
+
+def stale_check(res):
+    """STALE when the latest price (a live LTP, else the last closed bar) is past max_entry: the trade that
+    triggered is gone and buying now is a different, worse trade."""
+    t = res.get("trigger") or {}
+    me = t.get("max_entry")
+    if me is None:
+        return
+    px, src = (res["ltp"], "last price") if res.get("ltp") is not None else (
+        ((res.get("last") or {}).get("close")), "last close")
+    if px is not None and px > me:
+        res["stale"] = {"price": px, "source": src, "max_entry": me}
+    else:
+        res.pop("stale", None)
 
 
 def public(res):
@@ -976,6 +1043,8 @@ def entry_doc(res, now_utc):
             "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
             "prev_close": res.get("prev_close"), "cas": res.get("cas"), "session_close": res.get("session_close"),
+            "max_entry": t.get("max_entry"), "quality": t.get("quality"),
+            "stale": bool(res.get("stale")),
             "square_off": res.get("square_off"),
             "source": res.get("source") or "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
 
@@ -1034,9 +1103,29 @@ def describe(res):
             out.append("That was %d minutes ago; the last close is %s (%s bar%s). A late entry is a different "
                        "trade: the price, the stop distance and the odds have moved." % (
                            res["minutes_since"], inr(res["last"]["close"]), res["last"]["bar_start"], tag))
+        q = t.get("quality") or {}
+        if q:
+            bits = ["closed %.2f %% through" % q["close_through_pct"]]
+            if q.get("close_in_bar") is not None:
+                bits.append("in the top %d %% of its bar" % round(100 * (1 - q["close_in_bar"]))
+                            if q["close_in_bar"] >= 0.5 else "in the lower half of its bar")
+            if q.get("vwap") is not None:
+                bits.append("%s the session VWAP %s" % ("above" if q["above_vwap"] else "UNDER", inr(q["vwap"])))
+            out.append("Break quality: %s%s." % (", ".join(bits),
+                                                 "; WEAK: under %.1f %% through, one tick can undo it" % WEAK_PCT
+                                                 if q.get("weak") else ""))
+        if t.get("max_entry") is not None:
+            out.append("Max entry %s (the trigger close + %g %%): above that, do not chase." % (
+                inr(t["max_entry"]), t["max_chase_pct"]))
+        if res.get("stale"):
+            st = res["stale"]
+            out.append("STALE: the %s %s is past the max entry %s. Skip it, or wait for a new setup." % (
+                st["source"], inr(st["price"]), inr(st["max_entry"])))
         if res.get("data_note"):
             out.append(res["data_note"] + ".")
-        if res.get("minutes_since", 0) > step:
+        if res.get("stale"):
+            out.append("Nothing was placed.")
+        elif res.get("minutes_since", 0) > step:
             out.append("Nothing was placed.")
         else:
             out.append("This is the moment to get in, if you take the trade. Nothing was placed.")
@@ -1211,8 +1300,33 @@ def _opts(a, cfg):
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
+    extra = read_extra(a.config)
+    chase = a.max_chase_pct if getattr(a, "max_chase_pct", None) is not None else extra["max_chase_pct"]
+    if chase is not None and chase < 0:
+        raise EntryError("--max-chase-pct must be 0 or more")
     return {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
-            "min_volume_x": a.min_volume_x, "cfg": cfg}
+            "min_volume_x": a.min_volume_x, "cfg": cfg,
+            "require_vwap": bool(getattr(a, "require_vwap", False) or extra["require_vwap"]),
+            "max_chase_pct": chase}
+
+
+def read_extra(path):
+    """max_chase_pct and require_vwap from trader-in/config.json (they are not times)."""
+    out = dict(EXTRA_DEFAULTS)
+    if path and os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except ValueError:
+            return out
+        for k in EXTRA_DEFAULTS:
+            if doc.get(k) is not None:
+                out[k] = doc[k]
+    try:
+        out["max_chase_pct"] = float(out["max_chase_pct"]) if out["max_chase_pct"] is not None else None
+    except (TypeError, ValueError):
+        raise EntryError("max_chase_pct in the config must be a number")
+    return out
 
 
 def _cas(a, sym):
@@ -1269,6 +1383,7 @@ def cmd_check(a):
     chart, now = _load(a, sym, exch, parse_now(a.now) if a.now else None)
     res = evaluate(chart, now, **opts)
     _ltp(a, sym, exch, res)
+    stale_check(res)
     if a.write:
         write_json(a.write, entry_doc(res, now))
     if a.json:
@@ -1391,6 +1506,10 @@ def main(argv=None):
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
+        p.add_argument("--require-vwap", action="store_true",
+                       help="only count a close above the session VWAP (needs bars with volume)")
+        p.add_argument("--max-chase-pct", type=float,
+                       help="max_entry = the trigger close + this %% (default 0.2, or max_chase_pct in the config)")
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy only")
         p.add_argument("--now", help='pretend it is this India time, e.g. "2026-10-19 09:50"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
