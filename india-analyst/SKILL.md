@@ -9,7 +9,7 @@ description: >-
   crore. Consolidated by default, standalone on request; restates EPS across
   a bonus or split; flags exceptional items and big other income; says when
   the next results are due. Reads a concall transcript when you paste one,
-  and finds the company's own transcript filings. Use when the user says "how
+  and finds the company's own transcript filings. Also growth trajectory, results reaction and the season by industry. Use when the user says "how
   were Reliance's results", "analyse the Q2 numbers", "what changed this
   quarter", "is revenue growing", "compare margins", "HDFC Bank NII", "sum up
   the concall", "when are the results", "does it report this week", or before
@@ -146,6 +146,29 @@ cr, provisions ₹4,209 cr, net profit ₹20,700 cr (+5.6%), diluted EPS ₹13.4
 (+5.5%; the June 2025 EPS of
 ₹21.12 and older are restated for the 2025 1:1 bonus), exceptional items of
 -₹837 cr inside the quarter.
+
+## Swing: growth trajectory, results reaction and the season
+
+**Growth trajectory.** Every report adds a line: year-on-year revenue and EPS growth over the last
+four quarters, and whether each is accelerating, decelerating or mixed. It also gives the margin
+change from a year earlier. The same data goes into `metrics.json` as `trajectory`.
+
+**Results reaction.** `--reaction` shows how the stock took each past filing.
+- **Timing.** When it was filed: during the session, after the close or before the open.
+- **First session.** The first session that could trade on it, with its gap and its range in daily
+  ATRs.
+- **Drift.** The move over the next 5 and 10 sessions, also less NIFTY.
+- **Typical.** The median gap and range. A swing held over results carries that gap.
+
+Daily bars come from Yahoo, or from `--daily FILE`, a saved chart or a bundle.
+
+**Season.** `--season` takes many symbols and prints the latest quarter of each, grouped by industry
+(`--sectors trader-in/sectors.json`), the industries in order of their median revenue growth.
+
+```
+python3 results.py RELIANCE --reaction
+python3 results.py TCS INFY HCLTECH SUNPHARMA CIPLA --season
+```
 
 ## What it never does
 

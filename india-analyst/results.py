@@ -700,6 +700,8 @@ def render(symbol, result, notes=None, extra=None):
     out.append("What changed:")
     for line in changes(result):
         out.append("  - " + line)
+    if len(result["rows"]) >= 3:
+        out.append("  - " + trajectory_line(trajectory(result)))
     cur = result["rows"][0] if result["rows"] else None
     if cur:
         out.append("")
@@ -718,6 +720,176 @@ def render(symbol, result, notes=None, extra=None):
     return "\n".join(out) + "\n"
 
 
+# ---------------------------------------------------------------- swing: trajectory, reaction, season
+
+YAHOO_DAILY = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=2y&interval=1d"
+MARKET_OPEN, MARKET_CLOSE = _dt.time(9, 15), _dt.time(15, 30)
+
+
+def trajectory(result):
+    """Is growth speeding up or slowing down? Year-on-year revenue and EPS growth over the last four quarters
+    (oldest first) and the EBITDA (or net) margin against a year earlier. -> dict for metrics.json."""
+    rows = list(reversed(result["rows"][:4]))
+    rev = [r["revenue_yoy"] for r in rows]
+    eps = [r["eps_yoy"] for r in rows]
+
+    def word(xs):
+        xs = [x for x in xs if x is not None]
+        if len(xs) < 3:
+            return "unknown"
+        d = [b - a for a, b in zip(xs, xs[1:])]
+        if all(x > 0 for x in d[-2:]):
+            return "accelerating"
+        if all(x < 0 for x in d[-2:]):
+            return "decelerating"
+        return "mixed"
+    cur = result["rows"][0] if result["rows"] else {}
+    m_key = "net_margin" if result["format"] == "bank" else "ebitda_margin"
+    prior = None
+    for r in result["rows"]:
+        if cur.get("prior") and r["end"] == cur["prior"]["end"]:
+            prior = r.get(m_key)
+    m_now = cur.get(m_key)
+    return {"revenue_yoy_4q": rev, "eps_yoy_4q": eps, "revenue_trend": word(rev), "eps_trend": word(eps),
+            "margin": m_now, "margin_yoy_change": round(m_now - prior, 1) if m_now is not None and prior is not None else None,
+            "margin_basis": m_key}
+
+
+def trajectory_line(t):
+    def seq(xs):
+        return " -> ".join("-" if x is None else "%+.0f%%" % x for x in xs)
+    out = "Growth trajectory: revenue yoy %s (%s); EPS yoy %s (%s)" % (
+        seq(t["revenue_yoy_4q"]), t["revenue_trend"], seq(t["eps_yoy_4q"]), t["eps_trend"])
+    if t["margin_yoy_change"] is not None:
+        out += "; %s margin %+.1f pts yoy" % (t["margin_basis"].split("_")[0], t["margin_yoy_change"])
+    return out + "."
+
+
+def daily_from_chart(doc):
+    """Yahoo daily chart -> [{"d", "o", "h", "l", "c"}] (IST dates; holiday filler bars dropped)."""
+    r = doc["chart"]["result"][0]
+    q = r["indicators"]["quote"][0]
+    out = []
+    for i, t in enumerate(r.get("timestamp") or []):
+        c = (q.get("close") or [None])[i] if i < len(q.get("close") or []) else None
+        if c is None:
+            continue
+        o, h, lo = ((q.get(k) or [None] * (i + 1))[i] for k in ("open", "high", "low"))
+        v = (q.get("volume") or [None] * (i + 1))[i]
+        if v == 0 and o == h == lo == c:
+            continue
+        d = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(seconds=t)).astimezone(IST).date()
+        out.append({"d": d.isoformat(), "o": o if o is not None else c, "h": h if h is not None else c,
+                    "l": lo if lo is not None else c, "c": c})
+    return out
+
+
+def load_daily(fetcher, symbol, path=None, key=None):
+    """Daily bars for a symbol: a saved chart / bundle {yahoo_symbol: chart} (.json or .json.gz), or Yahoo."""
+    ysym = key or (symbol if symbol.startswith("^") else symbol + ".NS")
+    if path:
+        if path.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        else:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        if isinstance(doc, dict) and "chart" not in doc:
+            doc = doc.get(ysym)
+        if not doc:
+            raise ResultsError("no daily bars for %s in %s" % (ysym, path))
+        return daily_from_chart(doc)
+    data = fetcher.get(YAHOO_DAILY % urllib.parse.quote(ysym, safe=".^"), "daily-%s.json" % ysym)
+    return daily_from_chart(json.loads(data))
+
+
+def reaction_profile(result, bars, index_bars=None):
+    """How the stock took each past results filing: when it was filed (during the session, or after the
+    close / before the open), the first session that could react, its gap and its range in daily ATRs, and the
+    drift over the next 5 and 10 sessions (less NIFTY)."""
+    days = [b["d"] for b in bars]
+    idx = {b["d"]: b["c"] for b in index_bars or []}
+    out = []
+    for r in result["rows"]:
+        if not r.get("filed"):
+            continue
+        try:
+            ft = _dt.datetime.fromisoformat(r["filed"])
+        except ValueError:
+            continue
+        intraday = MARKET_OPEN <= ft.time() < MARKET_CLOSE
+        first = ft.date().isoformat() if ft.time() < MARKET_OPEN or intraday else None
+        i = next((k for k, d in enumerate(days) if (d >= first if first else d > ft.date().isoformat())), None)
+        if i is None or i < 15 or i + 1 >= len(bars):
+            continue
+        pre, b = bars[i - 1], bars[i]
+        trs = [max(x["h"] - x["l"], abs(x["h"] - p["c"]), abs(x["l"] - p["c"])) for p, x in zip(bars[i - 15:i - 1], bars[i - 14:i])]
+        atr = sum(trs) / len(trs)
+        row = {"quarter": r["fiscal"], "filed": r["filed"][:16], "timing": "during the session" if intraday else
+               ("before the open" if ft.time() < MARKET_OPEN else "after the close"), "reaction_day": b["d"],
+               "gap_pct": None if intraday else round(100 * (b["o"] / pre["c"] - 1), 2),
+               "day_pct": round(100 * (b["c"] / pre["c"] - 1), 2), "range_atr": round((b["h"] - b["l"]) / atr, 2),
+               "eps_yoy": r.get("eps_yoy"), "revenue_yoy": r.get("revenue_yoy")}
+        for n in (5, 10):
+            j = i + n
+            if j < len(bars):
+                drift = bars[j]["c"] / b["c"] - 1
+                row["drift_%d" % n] = round(100 * drift, 2)
+                if b["d"] in idx and bars[j]["d"] in idx:
+                    row["drift_%d_vs_nifty" % n] = round(100 * (drift - (idx[bars[j]["d"]] / idx[b["d"]] - 1)), 2)
+        out.append(row)
+    return out
+
+
+def render_reaction(prof):
+    if not prof:
+        return ["Results reaction: no past filing lines up with the daily bars."]
+    out = ["Results reaction (the first session that could trade on each filing):"]
+    for p in prof:
+        out.append("  %-8s filed %s (%s): %s %s, day %+.1f %%, range %.1fx ATR%s%s" % (
+            p["quarter"], p["filed"], p["timing"], p["reaction_day"],
+            ("gap %+.1f %%" % p["gap_pct"]) if p["gap_pct"] is not None else "no gap (traded live)",
+            p["day_pct"], p["range_atr"],
+            (", then %+.1f %% in 5 sessions" % p["drift_5"]) if "drift_5" in p else "",
+            (" (%+.1f vs NIFTY)" % p["drift_5_vs_nifty"]) if "drift_5_vs_nifty" in p else ""))
+    gaps = [abs(p["gap_pct"]) for p in prof if p["gap_pct"] is not None]
+    rng = [p["range_atr"] for p in prof]
+    if gaps:
+        out.append("  Typical: a %.1f %% gap (median, either way), a %.1fx ATR day. A swing held over results "
+                   "carries that gap: size it in (india-budget event_hold_risk_pct)." % (
+                       sorted(gaps)[len(gaps) // 2], sorted(rng)[len(rng) // 2]))
+    return out
+
+
+def season_table(results, sectors):
+    """Results season: the latest quarter per company, grouped by industry (sectors.json), the industries in
+    order of their median revenue growth."""
+    groups = {}
+    for x in results:
+        r = x["result"]["rows"][0] if x["result"]["rows"] else None
+        if not r:
+            continue
+        ind = (sectors.get(x["symbol"]) or {}).get("industry") or "Unclassified"
+        groups.setdefault(ind, []).append((x["symbol"], r, x.get("trajectory") or {}))
+
+    def med(vals):
+        vals = sorted(v for v in vals if v is not None)
+        if not vals:
+            return None
+        n = len(vals)
+        return vals[n // 2] if n % 2 else round((vals[n // 2 - 1] + vals[n // 2]) / 2.0, 1)
+    order = sorted(groups, key=lambda g: -(med([r["revenue_yoy"] for _, r, _ in groups[g]]) or -999))
+    out = ["RESULTS SEASON: %d companies in %d industr%s (by median revenue growth)" % (
+        sum(len(v) for v in groups.values()), len(groups), "y" if len(groups) == 1 else "ies")]
+    for g in order:
+        m = med([r["revenue_yoy"] for _, r, _ in groups[g]])
+        out.append("%s (median revenue yoy %s)" % (g, _p(m)))
+        for sym, r, t in sorted(groups[g], key=lambda z: -(z[1]["revenue_yoy"] or -999)):
+            out.append("  %-12s %-8s rev %8s  EPS %8s  %s" % (sym, r["fiscal"], _p(r["revenue_yoy"]),
+                                                            _p(r["eps_yoy"]), t.get("revenue_trend", "")))
+    return out
+
+
 def metrics_row(symbol, exchange, result):
     rows = result["rows"]
     cur = rows[0] if rows else {}
@@ -733,6 +905,7 @@ def metrics_row(symbol, exchange, result):
             "net_income_growth_yoy": cur.get("net_profit_yoy"), "nii_growth_yoy": cur.get("nii_yoy"),
             "gross_margin": None, "ebitda_margin": cur.get("ebitda_margin"),
             "operating_margin": cur.get("operating_margin"), "net_margin": cur.get("net_margin"),
+            "trajectory": trajectory(result) if rows else None,
             "source": "NSE results XBRL"}
 
 
@@ -839,6 +1012,12 @@ def main(argv=None):
     ap.add_argument("--events", nargs="?", const="trader-in/events.json", metavar="FILE",
                     help="write upcoming results / board meetings for india-risk (default trader-in/events.json)")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--reaction", action="store_true",
+                    help="swing: how the stock took each past results filing (gap, range, 5 / 10-day drift)")
+    ap.add_argument("--daily", metavar="FILE", help="saved Yahoo daily chart or bundle for --reaction (else Yahoo)")
+    ap.add_argument("--season", action="store_true",
+                    help="results season: the latest quarter of every symbol, grouped by industry")
+    ap.add_argument("--sectors", default="trader-in/sectors.json", help="india-scanner's sectors.json, for --season")
     args = ap.parse_args(argv)
     if args.events and args.no_events:
         ap.error("--events needs NSE's event calendar: drop --no-events")
@@ -868,12 +1047,25 @@ def main(argv=None):
         res = rep["result"]
         ev_rows += rep.get("events") or []
         ev_syms.append(symbol)
-        results.append({"symbol": symbol, "exchange": exch, "result": res,
-                        "changes": changes(res), "notes": rep["notes"],
-                        "transcripts": rep["transcripts"]})
+        entry = {"symbol": symbol, "exchange": exch, "result": res, "changes": changes(res), "notes": rep["notes"],
+                 "transcripts": rep["transcripts"], "trajectory": trajectory(res) if res["rows"] else None}
+        if args.reaction:
+            try:
+                bars = load_daily(fetcher, symbol, args.daily)
+                try:
+                    ib = load_daily(fetcher, "^NSEI", args.daily)
+                except (ResultsError, OSError, ValueError, KeyError, IndexError):
+                    ib = None
+                entry["reaction"] = reaction_profile(res, bars, ib)
+            except (ResultsError, OSError, ValueError, KeyError, IndexError) as exc:
+                entry["reaction"] = None
+                rep["notes"].append("results reaction: no daily bars (%s)" % exc)
+        results.append(entry)
         rows.append(metrics_row(symbol, exch, res))
-        if not args.json:
+        if not args.json and not args.season:
             sys.stdout.write(render(symbol, res, rep["notes"], rep["transcripts"]))
+            if args.reaction and entry.get("reaction") is not None:
+                sys.stdout.write("\n".join(render_reaction(entry["reaction"])) + "\n")
             sys.stdout.write("\n")
     if use_cache and cache:
         folder = os.path.dirname(args.cache)
@@ -881,6 +1073,14 @@ def main(argv=None):
             os.makedirs(folder, exist_ok=True)
         with open(args.cache, "w", encoding="utf-8") as fh:
             json.dump(cache, fh)
+    if args.season and not args.json and results:
+        sec = {}
+        if args.sectors and os.path.isfile(args.sectors):
+            with open(args.sectors, encoding="utf-8") as fh:
+                sec = (json.load(fh) or {}).get("symbols") or {}
+        sys.stdout.write("\n".join(season_table(results, sec)) + "\n")
+        if not sec:
+            sys.stdout.write("No sectors.json: run india-scanner universe --index nifty500 to group by industry.\n")
     if args.json:
         print(json.dumps(results, indent=2, ensure_ascii=False))
     if args.events and ev_syms:

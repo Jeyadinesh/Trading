@@ -337,7 +337,7 @@ def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
     0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
     SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
+    brokerage + exchange + SEBI. DP charge on a delivery sell: Rs 13.50 + GST per scrip a day."""
     intraday = str(product).upper() != "CNC"
     turnover = buy_value + sell_value
     brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
@@ -346,7 +346,10 @@ def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     sebi = 0.000001 * turnover
     stamp = (0.00003 if intraday else 0.00015) * buy_value
     gst = 0.18 * (brokerage + exch + sebi)
+    dp = DP_CHARGE if (not intraday and sell_value > 0) else 0.0      # CDSL DP charge on a delivery sell
     parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
+    if dp:
+        parts["dp"] = dp
     out = {k: round(v, 2) for k, v in parts.items()}
     out["total"] = round(sum(parts.values()), 2)
     return out
@@ -1395,6 +1398,433 @@ def render_chart(doc, height=17):
 
 # ---------------------------------------------------------------- commands
 
+# ---------------------------------------------------------------- swing: the daily engine
+
+DP_CHARGE = 15.93          # CDSL DP charge per scrip per sell day (Zerodha, incl. GST), on a CNC sell
+SWING_HOLD = 10            # sessions, when the plan does not say
+REGIME_MA = 200            # NIFTY over / under its 200-day average splits the history
+
+
+def daily_url(ysym, rng="5y", host="query1"):
+    return "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=%s&interval=1d" % (
+        host, urllib.parse.quote(ysym, safe=".^"), rng)
+
+
+def _daily_bars(doc):
+    """A Yahoo daily chart document -> [{"d", "o", "h", "l", "c"}] (IST dates, null bars dropped)."""
+    try:
+        r = doc["chart"]["result"][0]
+    except (KeyError, TypeError, IndexError):
+        raise TMError("not a Yahoo chart document")
+    q = ((r.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    out = []
+    for i, t in enumerate(r.get("timestamp") or []):
+        vals = [(q.get(k) or [None] * (i + 1))[i] if i < len(q.get(k) or []) else None
+                for k in ("open", "high", "low", "close")]
+        vol = (q.get("volume") or [None] * (i + 1))[i] if i < len(q.get("volume") or []) else None
+        if t is None or vals[3] is None or (vol == 0 and len({vals[0], vals[1], vals[2], vals[3]}) == 1):
+            continue                                     # a flat no-volume bar: a holiday Yahoo filled in
+        c = float(vals[3])
+        o, h, lo = (float(v) if v is not None else c for v in vals[:3])
+        d = to_ist(utc_of(t)).date().isoformat()
+        bar = {"d": d, "o": o, "h": max(h, o, c), "l": min(lo, o, c), "c": c}
+        if out and out[-1]["d"] == d:
+            out[-1] = bar
+        else:
+            out.append(bar)
+    return out
+
+
+def load_daily_bundle(path=None, symbols=(), exchange="NSE"):
+    """{yahoo_symbol: bars} from a saved chart, a bundle {yahoo_symbol: chart} (.json / .json.gz), or Yahoo
+    (range=5y&interval=1d, one request per symbol, polite pause)."""
+    out = {}
+    if path:
+        try:
+            if path.endswith(".gz"):
+                with gzip.open(path, "rt", encoding="utf-8") as fh:
+                    doc = json.load(fh)
+            else:
+                with open(path, encoding="utf-8") as fh:
+                    doc = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise TMError("could not read %s: %s" % (path, e))
+        if isinstance(doc, dict) and "chart" in doc:
+            ysym = str(((doc["chart"].get("result") or [{}])[0].get("meta") or {}).get("symbol") or "").upper()
+            return {ysym: _daily_bars(doc)}
+        for k, v in (doc or {}).items():
+            out[str(k).upper()] = _daily_bars(v)
+        return out
+    for n, s in enumerate(symbols):
+        ysym = s if s.startswith("^") or "." in s else yahoo_symbol(s, exchange)
+        if n:
+            _sleep(PAUSE)
+        try:
+            out[ysym.upper()] = _daily_bars(json.loads(_get(daily_url(ysym))))
+        except urllib.error.HTTPError as e:
+            raise TMError("Yahoo answered HTTP %d for %s daily bars" % (e.code, ysym))
+        except (urllib.error.URLError, OSError) as e:
+            raise TMError("could not reach Yahoo: %s" % e)
+    return out
+
+
+def day_moves(bars):
+    """Each session relative to the close before it: (open, high, low, close) / previous close."""
+    out = []
+    for p, b in zip(bars, bars[1:]):
+        pc = p["c"]
+        if pc and pc > 0:
+            out.append((b["o"] / pc, b["h"] / pc, b["l"] / pc, b["c"] / pc))
+    return out
+
+
+def walk(entry, stop, target, moves, max_hold, basis="intraday"):
+    """One held swing through these sessions. -> (exit price, how, sessions held, gapped through the stop).
+    A day that touches both the stop and the target counts as the stop (the daily bar has no order inside)."""
+    pc = entry
+    for k, (o, h, lo, c) in enumerate(moves, 1):
+        O, H, L, C = pc * o, pc * h, pc * lo, pc * c
+        if O >= target:
+            return O, "target", k, False
+        if basis == "close":
+            if H >= target and C > stop:
+                return target, "target", k, False
+            if C <= stop:
+                return C, "stop", k, O <= stop
+        else:
+            if O <= stop:
+                return O, "stop", k, True
+            if L <= stop:
+                return stop, "stop", k, False
+            if H >= target:
+                return target, "target", k, False
+        if k >= max_hold:
+            return C, "time", k, False
+        pc = C
+    return pc, "time", len(moves), False
+
+
+def _net(entry, exit_px, risk, qty, exchange):
+    ch = charges(entry * qty, exit_px * qty, "CNC", exchange)["total"]
+    gross = (exit_px - entry) / risk
+    return gross, gross - ch / (risk * qty)
+
+
+def swing_sim(moves, entry, stop, target, max_hold, basis, qty, exchange="NSE", replays=10000, seed=19, block=5):
+    """Monte Carlo: each replay strings together blocks of `block` consecutive past sessions (keeping their
+    volatility clustering and gaps) from the stock's own daily history, and holds the plan to its rules."""
+    if len(moves) < max(60, block * 4):
+        raise TMError("need at least %d past sessions of daily bars; have %d" % (max(60, block * 4), len(moves)))
+    rng = random.Random(seed)
+    risk = entry - stop
+    n = len(moves)
+    hits = {"target": 0, "stop": 0, "time": 0}
+    gaps, rs, nets, held = 0, [], [], []
+    for _ in range(replays):
+        path = []
+        while len(path) < max_hold:
+            s = rng.randrange(0, n - block + 1)
+            path.extend(moves[s:s + block])
+        px, how, k, gap = walk(entry, stop, target, path[:max_hold], max_hold, basis)
+        hits[how] += 1
+        gaps += gap
+        g, nt = _net(entry, px, risk, qty, exchange)
+        rs.append(g)
+        nets.append(nt)
+        held.append(k)
+    m = float(replays)
+    srt = sorted(nets)
+    return {"replays": replays, "p_target": hits["target"] / m, "p_stop": hits["stop"] / m,
+            "p_neither": hits["time"] / m, "p_gap_through_stop": gaps / m,
+            "avg_R": round(sum(rs) / m, 4), "avg_R_net": round(sum(nets) / m, 4),
+            "median_R_net": round(srt[len(srt) // 2], 4), "worst_R_net_5pct": round(srt[int(0.05 * len(srt))], 4),
+            "r_at_target": round((target - entry) / risk, 3), "avg_sessions": round(sum(held) / m, 2),
+            "charges_R": round(charges(entry * qty, entry * qty, "CNC", exchange)["total"] / (risk * qty), 4),
+            "qty": qty, "block": block, "until": "the close of session %d" % max_hold}
+
+
+def swing_ci(moves, entry, stop, target, max_hold, basis, qty, exchange, boots=60, replays=300, seed=19, block=5):
+    """A 90 % interval on net average R from resampling the history itself (20-session blocks): how much the
+    answer moves with which past the stock happened to have."""
+    if boots <= 0:
+        return None
+    rng = random.Random(seed + 1)
+    n, seg = len(moves), 20
+    vals = []
+    for b in range(boots):
+        pool = []
+        while len(pool) < n:
+            s = rng.randrange(0, max(1, n - seg + 1))
+            pool.extend(moves[s:s + seg])
+        mc = swing_sim(pool[:n], entry, stop, target, max_hold, basis, qty, exchange, replays, seed + 7 * b + 3, block)
+        vals.append(mc["avg_R_net"])
+    vals.sort()
+    return [round(vals[int(0.05 * (len(vals) - 1))], 4), round(vals[int(0.95 * (len(vals) - 1))], 4)]
+
+
+def swing_history(bars, risk_pct, reward_pct, max_hold, basis, qty_risk_inr, exchange="NSE", regime=None, step=1):
+    """Every past session as an entry at its close, with the plan's stop and target distances (as a percent of
+    the entry): what holding the same plan from there did. regime: {date: "up" | "down"} (NIFTY vs its 200-day)."""
+    moves = day_moves(bars)
+    rows = []
+    for t in range(60, len(bars) - 1, max(1, step)):
+        entry = bars[t]["c"]
+        stop, target = entry * (1 - risk_pct), entry * (1 + reward_pct)
+        risk = entry - stop
+        qty = max(1, int(qty_risk_inr // risk)) if risk > 0 else 1
+        fwd = moves[t:t + max_hold]
+        if len(fwd) < 1:
+            break
+        px, how, k, gap = walk(entry, stop, target, fwd, max_hold, basis)
+        if how == "time" and k < max_hold:
+            continue                                     # not enough sessions left to know
+        g, nt = _net(entry, px, risk, qty, exchange)
+        rows.append({"d": bars[t]["d"], "how": how, "R": round(g, 3), "R_net": round(nt, 3), "gap": gap,
+                     "regime": (regime or {}).get(bars[t]["d"])})
+    return rows
+
+
+def summarize_rows(rows, max_hold):
+    n = len(rows)
+    if not n:
+        return None
+    wins = sum(1 for r in rows if r["R_net"] > 0)
+    ind = max(1, n // max(1, max_hold))      # overlapping holds: about one independent trade per hold length
+    return {"n": n, "independent": ind, "win_rate": round(wins / float(n), 4),
+            "win_rate_90": wilson(round(wins * ind / float(n)), ind),
+            "p_target": round(sum(r["how"] == "target" for r in rows) / float(n), 4),
+            "p_stop": round(sum(r["how"] == "stop" for r in rows) / float(n), 4),
+            "p_gap_through_stop": round(sum(r["gap"] for r in rows) / float(n), 4),
+            "avg_R_net": round(sum(r["R_net"] for r in rows) / float(n), 4)}
+
+
+def regime_map(index_bars, n=REGIME_MA):
+    out, closes = {}, []
+    for b in index_bars:
+        closes.append(b["c"])
+        if len(closes) >= n:
+            out[b["d"]] = "up" if b["c"] >= sum(closes[-n:]) / float(n) else "down"
+    return out
+
+
+def swing_plan(a, now_utc):
+    raw = None
+    if not a.symbol:
+        try:
+            with open(a.plan, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise TMError("no plan at %s (run india-exit --horizon swing): %s" % (a.plan, e))
+    else:
+        raw = {"symbol": a.symbol, "exchange": a.exchange or "NSE", "entry": a.entry, "stop": a.stop,
+               "target": a.target, "date": a.date or to_ist(now_utc).date().isoformat(), "horizon": "swing"}
+    for k in ("entry", "stop", "target"):
+        if not isinstance(raw.get(k), (int, float)):
+            raise TMError("the plan needs a numeric %s" % k)
+    if not raw["stop"] < raw["entry"] < raw["target"]:
+        raise TMError("a long plan needs stop < entry < target")
+    sym, exch = parse_symbol(raw["symbol"], raw.get("exchange"))
+    return {"symbol": sym, "exchange": exch, "entry": float(raw["entry"]), "stop": float(raw["stop"]),
+            "target": float(raw["target"]), "date": raw.get("date"), "horizon": "swing",
+            "max_hold_sessions": int(a.max_hold or raw.get("max_hold_sessions") or SWING_HOLD),
+            "stop_basis": a.stop_basis or raw.get("stop_basis") or "intraday", "setup": raw.get("setup")}
+
+
+def swing_machine(plan, data, now_utc, replays=10000, seed=19, block=5, boots=60, risk_inr=None, qty=None,
+                  peers=(), index="^NSEI"):
+    ysym = yahoo_symbol(plan["symbol"], plan["exchange"]).upper()
+    bars = data.get(ysym)
+    if not bars:
+        raise TMError("no daily bars for %s" % ysym)
+    today = to_ist(now_utc).date().isoformat()
+    bars = [b for b in bars if b["d"] < today or (b["d"] == today and to_ist(now_utc).time() >= datetime.time(15, 30))]
+    moves = day_moves(bars)
+    entry, stop, target = plan["entry"], plan["stop"], plan["target"]
+    risk = entry - stop
+    q = qty or max(1, int((risk_inr or DEFAULT_RISK_INR) // risk))
+    hold, basis = plan["max_hold_sessions"], plan["stop_basis"]
+    mc = swing_sim(moves, entry, stop, target, hold, basis, q, plan["exchange"], replays, seed, block)
+    ci = swing_ci(moves, entry, stop, target, hold, basis, q, plan["exchange"], boots, 300, seed, block)
+    if ci:
+        mc["ci"] = {"avg_R_net": ci}
+    reg = regime_map(data.get(index.upper(), [])) if index else {}
+    rp, wp = risk / entry, (target - entry) / entry
+    rows = swing_history(bars, rp, wp, hold, basis, risk_inr or DEFAULT_RISK_INR, plan["exchange"], reg)
+    hist = {"all": summarize_rows(rows, hold)}
+    for k in ("up", "down"):
+        sub = [r for r in rows if r["regime"] == k]
+        if sub:
+            hist["nifty_" + k] = summarize_rows(sub, hold)
+    now_reg = reg.get(max(reg)) if reg else None
+    peer_out = {}
+    for p in peers:
+        pb = data.get(p.upper()) or data.get(yahoo_symbol(p, "NSE").upper())
+        if pb and p.upper() != ysym:
+            pr = swing_history(pb, rp, wp, hold, basis, risk_inr or DEFAULT_RISK_INR, "NSE", reg)
+            peer_out[p.upper().replace(".NS", "")] = summarize_rows(pr, hold)
+    if peer_out:
+        pooled = []
+        for p in peers:
+            pb = data.get(p.upper()) or data.get(yahoo_symbol(p, "NSE").upper())
+            if pb and p.upper() != ysym:
+                pooled.extend(swing_history(pb, rp, wp, hold, basis, risk_inr or DEFAULT_RISK_INR, "NSE", reg))
+        hist["peers_pooled"] = summarize_rows(pooled, hold)
+    return {"engine": "daily", "plan": dict(plan), "mc": mc, "history": hist, "peers": peer_out,
+            "regime_now": now_reg, "sessions": len(bars), "first": bars[0]["d"] if bars else None,
+            "last": bars[-1]["d"] if bars else None, "verdict": verdict(mc), "notes": verdict_notes(mc),
+            "made_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def swing_report(doc):
+    p, mc, h = doc["plan"], doc["mc"], doc["history"]
+    L = ["Time Machine, SWING (daily): %s %s, entry %s, stop %s, target %s, up to %d sessions, stop on %s"
+         % (p["symbol"], p["exchange"], inr(p["entry"]), inr(p["stop"]), inr(p["target"]), p["max_hold_sessions"],
+            "a daily close" if p["stop_basis"] == "close" else "any touch"),
+         "Daily history: %d sessions (%s to %s)." % (doc["sessions"], doc["first"], doc["last"]),
+         "%d replays of %d-session blocks from its own past:" % (mc["replays"], mc["block"]),
+         "  target first %.1f %%, stop first %.1f %%, out at the time limit %.1f %% (held %.1f sessions on average)"
+         % (100 * mc["p_target"], 100 * mc["p_stop"], 100 * mc["p_neither"], mc["avg_sessions"]),
+         "  opened through the stop (a gap fill, worse than the stop) in %.1f %%" % (100 * mc["p_gap_through_stop"]),
+         "  average R %+.3f, after CNC charges and DP %+.3f (%s); worst 5 %% %+.2fR"
+         % (mc["avg_R"], mc["avg_R_net"],
+            ("90 %% interval %+.3f to %+.3f" % tuple(mc["ci"]["avg_R_net"])) if mc.get("ci") else "no interval",
+            mc["worst_R_net_5pct"])]
+    a = h.get("all")
+    if a:
+        L.append("Every past session as the entry (same stop and target distances): %d trades (~%d independent), "
+                 "won %.0f %%, target %.0f %% / stop %.0f %%, net %+.3fR a trade"
+                 % (a["n"], a["independent"], 100 * a["win_rate"], 100 * a["p_target"], 100 * a["p_stop"],
+                    a["avg_R_net"]))
+    for k, word in (("nifty_up", "NIFTY over its 200-day"), ("nifty_down", "NIFTY under its 200-day")):
+        if h.get(k):
+            L.append("  %s: %d trades, net %+.3fR, won %.0f %%" % (word, h[k]["n"], h[k]["avg_R_net"],
+                                                                   100 * h[k]["win_rate"]))
+    if doc.get("regime_now"):
+        L.append("  NIFTY is %s its 200-day now: that row is the one that matches today."
+                 % ("over" if doc["regime_now"] == "up" else "under"))
+    for s, r in sorted((doc.get("peers") or {}).items()):
+        if r:
+            L.append("  peer %-12s %d trades, net %+.3fR, won %.0f %%" % (s, r["n"], r["avg_R_net"], 100 * r["win_rate"]))
+    if h.get("peers_pooled"):
+        r = h["peers_pooled"]
+        L.append("  peers pooled: %d trades, net %+.3fR, won %.0f %%" % (r["n"], r["avg_R_net"], 100 * r["win_rate"]))
+    L.append("Verdict: " + doc["verdict"])
+    L.extend(doc.get("notes") or [])
+    L.append("The past is not the future: a daily replay knows nothing of the next results day or news. "
+             "india-budget reads the net R interval as evidence.")
+    return L
+
+
+def cmd_swing(a):
+    now = parse_now(a.now)
+    plan = swing_plan(a, now)
+    peers = [s.strip() for s in (a.peers or "").split(",") if s.strip()]
+    want = [plan["symbol"]] + peers + ([a.index] if a.index else [])
+    data = load_daily_bundle(a.daily, [] if a.daily else want, plan["exchange"])
+    doc = swing_machine(plan, data, now, a.replays, a.seed, a.block, a.boots, a.risk_inr, a.qty,
+                        [p if p.startswith("^") or "." in p else yahoo_symbol(p, "NSE") for p in peers], a.index)
+    if a.write:
+        _write(a.write, doc)
+    if a.json:
+        print(json.dumps(doc, indent=2, ensure_ascii=False))
+    else:
+        for line in swing_report(doc):
+            print(line)
+        if a.write:
+            print("Wrote %s." % a.write)
+    return 0
+
+
+# ---------------------------------------------------------------- event study
+
+def event_study(bars, dates, index_bars=None, sector_bars=None, windows=(1, 5, 10, 20)):
+    """How the stock moved around each past event: the event-day gap and the return from the close before the
+    event to the close N sessions later, raw and less NIFTY (and less the sector index)."""
+    pos = {b["d"]: i for i, b in enumerate(bars)}
+    days = [b["d"] for b in bars]
+
+    def ret_over(bs, d0, d1):
+        m = {b["d"]: b["c"] for b in bs}
+        return (m[d1] / m[d0] - 1) if d0 in m and d1 in m and m[d0] else None
+
+    rows = []
+    for e in sorted(set(dates)):
+        i = next((k for k, d in enumerate(days) if d >= e), None)
+        if i is None or i < 15:
+            continue
+        pre = bars[i - 1]
+        trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars[i - 15:i - 1], bars[i - 14:i])]
+        atr = sum(trs) / len(trs) if trs else None
+        row = {"event": e, "day": bars[i]["d"], "gap_pct": round(100 * (bars[i]["o"] / pre["c"] - 1), 2),
+               "range_atr": round((bars[i]["h"] - bars[i]["l"]) / atr, 2) if atr else None}
+        for n in windows:
+            j = i + n - 1
+            if j >= len(bars):
+                continue
+            r = bars[j]["c"] / pre["c"] - 1
+            row["ret_%d" % n] = round(100 * r, 2)
+            for key, ib in (("nifty", index_bars), ("sector", sector_bars)):
+                if ib:
+                    ir = ret_over(ib, pre["d"], bars[j]["d"])
+                    if ir is not None:
+                        row["abn_%s_%d" % (key, n)] = round(100 * (r - ir), 2)
+        rows.append(row)
+    summ = {}
+    keys = sorted({k for r in rows for k in r if k.startswith(("ret_", "abn_", "gap_", "range_"))},
+                  key=lambda k: (k.rsplit("_", 1)[0], int(k.rsplit("_", 1)[1]) if k.rsplit("_", 1)[1].isdigit() else 0))
+    for k in keys:
+        vals = sorted(r[k] for r in rows if r.get(k) is not None)
+        if vals:
+            summ[k] = {"n": len(vals), "mean": round(sum(vals) / len(vals), 2), "median": vals[len(vals) // 2],
+                       "positive": round(sum(v > 0 for v in vals) / float(len(vals)), 2)}
+    return {"events": rows, "summary": summ}
+
+
+def cmd_event(a):
+    sym, exch = parse_symbol(a.symbol, a.exchange)
+    dates = [d.strip() for d in (a.dates or "").split(",") if d.strip()]
+    if a.events:
+        try:
+            with open(a.events, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise TMError("could not read %s: %s" % (a.events, e))
+        for e in (doc.get("events", doc) if isinstance(doc, dict) else doc) or []:
+            if isinstance(e, dict) and str(e.get("symbol", "")).upper() in (sym, "*") and \
+                    (not a.type or e.get("type") == a.type) and e.get("date"):
+                dates.append(str(e["date"]))
+    if not dates:
+        raise TMError("no event dates: give --dates 2026-01-20,2026-04-21 or --events FILE --type results")
+    ysym = yahoo_symbol(sym, exch).upper()
+    want = [ysym] + [x for x in (a.index, a.sector) if x]
+    data = load_daily_bundle(a.daily, [] if a.daily else want, exch)
+    if ysym not in data:
+        raise TMError("no daily bars for %s" % ysym)
+    res = event_study(data[ysym], dates, data.get((a.index or "").upper()), data.get((a.sector or "").upper()),
+                      tuple(int(x) for x in a.windows.split(",")))
+    res.update({"symbol": sym, "type": a.type, "index": a.index, "sector": a.sector})
+    if a.write:
+        _write(a.write, res)
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    print("Event study: %s around %d %s date%s (returns from the close before the event)"
+          % (sym, len(res["events"]), a.type or "event", "" if len(res["events"]) == 1 else "s"))
+    for r in res["events"]:
+        print("  %s  gap %+.2f %%  range %sx ATR  %s" % (
+            r["day"], r["gap_pct"], r["range_atr"], "  ".join(
+                "%dd %+.1f%%%s" % (n, r["ret_%d" % n], (" (vs NIFTY %+.1f)" % r["abn_nifty_%d" % n])
+                                    if ("abn_nifty_%d" % n) in r else "")
+                for n in (1, 5, 10, 20) if ("ret_%d" % n) in r)))
+    s = res["summary"]
+    for k in sorted(s):
+        print("  %-18s mean %+.2f  median %+.2f  positive %.0f %% (n %d)" % (
+            k, s[k]["mean"], s[k]["median"], 100 * s[k]["positive"], s[k]["n"]))
+    if len(res["events"]) < 8:
+        print("Under 8 events: a tendency at best, not an edge.")
+    return 0
+
+
 def _write(path, doc):
     d = os.path.dirname(path)
     if d:
@@ -1498,12 +1928,46 @@ def main(argv=None):
     common(p)
     p.add_argument("--from", dest="from_file", nargs="?", const=os.path.join("trader-in", "timemachine.json"),
                    metavar="PATH", help="draw a saved result instead of running again")
+    p = sub.add_parser("swing", help="replay a SWING plan (CNC, held for days) on daily bars")
+    p.add_argument("--plan", default=os.path.join("trader-in", "plan.json"))
+    p.add_argument("--symbol")
+    p.add_argument("--exchange", choices=["NSE", "BSE"])
+    p.add_argument("--date")
+    p.add_argument("--entry", type=float)
+    p.add_argument("--stop", type=float)
+    p.add_argument("--target", type=float)
+    p.add_argument("--max-hold", type=int, help="sessions (default the plan's max_hold_sessions, else %d)" % SWING_HOLD)
+    p.add_argument("--stop-basis", choices=["intraday", "close"])
+    p.add_argument("--daily", metavar="FILE", help="saved Yahoo daily chart or bundle {yahoo_symbol: chart}; else Yahoo 5y")
+    p.add_argument("--peers", help="comma list of peer symbols: the same plan replayed on each (TCS,INFY,HCLTECH)")
+    p.add_argument("--index", default="^NSEI", help="the regime index (default ^NSEI; empty to skip)")
+    p.add_argument("--replays", type=int, default=10000)
+    p.add_argument("--seed", type=int, default=19)
+    p.add_argument("--block", type=int, default=5, help="consecutive past sessions per draw (default 5)")
+    p.add_argument("--boots", type=int, default=60, help="history-bootstrap rounds for the 90-percent interval")
+    p.add_argument("--qty", type=int)
+    p.add_argument("--risk-inr", type=float)
+    p.add_argument("--now")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--write", nargs="?", const=os.path.join("trader-in", "timemachine.json"), metavar="PATH")
+    p = sub.add_parser("event", help="how the stock moved around past results / events (vs NIFTY and its sector)")
+    p.add_argument("symbol")
+    p.add_argument("--exchange", choices=["NSE", "BSE"])
+    p.add_argument("--dates", help="comma list of past event dates, YYYY-MM-DD")
+    p.add_argument("--events", metavar="FILE", help="an events file (trader-in/events.json shape)")
+    p.add_argument("--type", help="only this event type from --events (results, ex_date, ...)")
+    p.add_argument("--daily", metavar="FILE")
+    p.add_argument("--index", default="^NSEI")
+    p.add_argument("--sector", help="the sector index, e.g. ^CNXIT, ^NSEBANK, ^CNXPHARMA")
+    p.add_argument("--windows", default="1,5,10,20")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--write", metavar="PATH")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"run": cmd_run, "chart": cmd_chart}[a.cmd](a)
+        return {"run": cmd_run, "chart": cmd_chart, "swing": cmd_swing, "event": cmd_event}[a.cmd](a)
     except TMError as e:
         print("timemachine.py: %s" % e, file=sys.stderr)
         return 1

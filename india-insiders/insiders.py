@@ -798,6 +798,218 @@ def _iso_arg(s):
     return d
 
 
+# ---------------------------------------------------------------- swing: sweep, size and price context, overhang
+
+YAHOO_DAILY = "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1y&interval=1d"
+SIGNALS_OUT = "trader-in/insider-signals.json"
+# SEBI ICDR lock-ins that end after a listing: anchor investors (half at 30 days, the rest at 90), pre-IPO
+# shareholders (6 months), the promoters' minimum contribution (18 months)
+LOCKINS = ((30, "anchor investors' first half"), (90, "anchor investors' second half"),
+           (182, "pre-IPO shareholders (6 months)"), (548, "promoters' minimum contribution (18 months)"))
+
+
+def daily_bars(doc):
+    r = doc["chart"]["result"][0]
+    q = r["indicators"]["quote"][0]
+    out = []
+    for i, t in enumerate(r.get("timestamp") or []):
+        vals = {k: ((q.get(k) or [])[i] if i < len(q.get(k) or []) else None) for k in ("open", "high", "low", "close", "volume")}
+        if vals["close"] is None or (vals["volume"] == 0 and vals["open"] == vals["high"] == vals["low"] == vals["close"]):
+            continue
+        d = (_dt.datetime(1970, 1, 1, tzinfo=_dt.timezone.utc) + _dt.timedelta(seconds=t)).astimezone(IST).date()
+        c = vals["close"]
+        out.append({"d": d.isoformat(), "h": vals["high"] or c, "l": vals["low"] or c, "c": c, "v": vals["volume"] or 0})
+    return out
+
+
+def load_daily(session, symbol, path=None):
+    ysym = symbol + ".NS"
+    if path:
+        if path.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                doc = json.load(fh)
+        else:
+            doc = json.loads(_read(path))
+        doc = doc if "chart" in doc else doc.get(ysym)
+        if not doc:
+            raise InsidersError("no daily bars for %s in %s" % (ysym, path))
+        return daily_bars(doc)
+    req = urllib.request.Request(YAHOO_DAILY % urllib.parse.quote(ysym, safe="."),
+                                 headers={"User-Agent": ARCHIVE_UA, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return daily_bars(json.loads(resp.read().decode("utf-8")))
+    except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as exc:
+        raise InsidersError("Yahoo daily bars for %s: %s" % (ysym, exc))
+
+
+def price_context(bars, value_inr=None, avg_price=None, on=None):
+    """How big and at what price: rupees against the 20-day average daily turnover (ADV), the insider's average
+    price against the last close and the 52-week range, and (for a deal on `on`) the price against that day's
+    close and its typical price (high + low + close) / 3, a VWAP stand-in."""
+    if len(bars) < 21:
+        return {}
+    last = bars[-1]
+    adv = sum(b["c"] * b["v"] for b in bars[-20:]) / 20.0
+    hi52, lo52 = max(b["h"] for b in bars[-252:]), min(b["l"] for b in bars[-252:])
+    out = {"last_close": round(last["c"], 2), "last_date": last["d"], "adv20_inr": round(adv, 0),
+           "high52": round(hi52, 2), "low52": round(lo52, 2),
+           "pos_in_52w_pct": round(100 * (last["c"] - lo52) / (hi52 - lo52), 1) if hi52 > lo52 else None}
+    if value_inr:
+        out["days_of_adv"] = round(abs(value_inr) / adv, 2) if adv else None
+    if avg_price:
+        out["avg_price"] = avg_price
+        out["vs_last_close_pct"] = round(100 * (last["c"] / avg_price - 1), 2)
+    if on:
+        b = next((x for x in bars if x["d"] == on), None)
+        if b and avg_price:
+            typ = (b["h"] + b["l"] + b["c"]) / 3.0
+            out["deal_vs_close_pct"] = round(100 * (avg_price / b["c"] - 1), 2)
+            out["deal_vs_typical_pct"] = round(100 * (avg_price / typ - 1), 2)
+    return out
+
+
+def signals_for(sym, rows, since, until, cluster_min=CLUSTER_MIN):
+    """One symbol's PIT rows -> the signals worth a swing trader's look, each a dict."""
+    sm = summarize_pit(rows, since, until, cluster_min)
+    out = []
+    mk = [r for r in rows if since <= (r.get("trade_to") or r.get("disclosed") or "") <= until
+          and r.get("mode") == "market" and r.get("action") in ("buy", "sell")]
+
+    def avg(side):
+        v = sum(r.get("value_inr") or 0 for r in mk if r["action"] == side)
+        s = sum(r.get("shares") or 0 for r in mk if r["action"] == side)
+        return round(v / s, 2) if s else None
+    last = max([r.get("disclosed") or "" for r in mk] or [until])
+    if sm["cluster_buying"]:
+        out.append({"symbol": sym, "kind": "cluster_buy", "date": last, "value_inr": sm["net_inr"],
+                    "avg_price": avg("buy"), "who": "%d insiders" % sm["market_buyers"], "positive": True})
+    prom = sm["by_category"].get("promoter") or {}
+    if prom.get("net_inr", 0) > 0 and prom.get("buyers"):
+        out.append({"symbol": sym, "kind": "promoter_buy", "date": last, "value_inr": prom["net_inr"],
+                    "avg_price": avg("buy"), "who": "promoter group", "positive": True})
+    if sm["cluster_selling"]:
+        out.append({"symbol": sym, "kind": "cluster_sell", "date": last, "value_inr": sm["net_inr"],
+                    "avg_price": avg("sell"), "who": "%d insiders" % sm["market_sellers"], "positive": False})
+    for r in rows:
+        d = r.get("disclosed") or r.get("trade_to") or ""
+        if since <= d <= until and r.get("action") in ("pledge invoked", "pledge created"):
+            out.append({"symbol": sym, "kind": r["action"].replace(" ", "_"), "date": d, "value_inr": r.get("value_inr"),
+                        "avg_price": r.get("avg_price"), "who": r.get("who"), "positive": False})
+    return out
+
+
+def overhang_events(signals, listings=None, today=None):
+    """Supply that can hang over a swing -> trader-in/events.json rows: a pledge invoked (lenders selling),
+    and the IPO lock-in ends from a listings file {"SYMBOL": "listing date"}."""
+    rows = []
+    for s in signals:
+        if s["kind"] == "pledge_invoked":
+            rows.append({"symbol": s["symbol"], "date": s["date"], "type": "pledge_invoked",
+                         "note": "pledged shares invoked (%s): lenders may sell" % (s.get("who") or "?"),
+                         "source": "india-insiders"})
+    for sym, listed in (listings or {}).items():
+        try:
+            d0 = _dt.date.fromisoformat(str(listed))
+        except ValueError:
+            continue
+        for days, who in LOCKINS:
+            d = d0 + _dt.timedelta(days=days)
+            if not today or d.isoformat() >= today:
+                rows.append({"symbol": _sym(sym), "date": d.isoformat(), "type": "lockin_expiry",
+                             "note": "IPO lock-in ends: %s (listed %s)" % (who, listed), "source": "india-insiders"})
+    return rows
+
+
+def merge_events(path, rows):
+    doc = load_json(path, {}) or {}
+    evs = doc.get("events", []) if isinstance(doc, dict) else list(doc)
+    have = {(e.get("symbol"), e.get("date"), e.get("type")) for e in evs if isinstance(e, dict)}
+    n = 0
+    for r in rows:
+        k = (r["symbol"], r["date"], r["type"])
+        if k not in have:
+            evs.append(r)
+            have.add(k)
+            n += 1
+    save_json(path, dict(doc if isinstance(doc, dict) else {}, events=evs))
+    return n
+
+
+def universe_symbols(path):
+    if not os.path.isfile(path):
+        raise InsidersError("no %s: run india-scanner universe --index nifty500 first, or pass --symbols" % path)
+    out = []
+    for ln in _read(path).splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#"):
+            out.append(_sym(ln.split("|")[0]))
+    return out
+
+
+def run_sweep(args, session):
+    today = args.today or today_ist().isoformat()
+    since = (_dt.date.fromisoformat(today) - _dt.timedelta(days=args.days)).isoformat()
+    syms = [_sym(s) for s in args.symbols] if args.symbols else universe_symbols(args.universe)
+    if args.limit:
+        syms = syms[:args.limit]
+    signals, notes = [], []
+    if not args.offline and len(syms) > 50:
+        print("Sweeping %d symbols at one NSE request a second (~%d minutes)..." % (len(syms), len(syms) * PAUSE // 60 + 1),
+              file=sys.stderr)
+    for sym in syms:
+        if args.offline:
+            path = os.path.join(args.offline, "pit-%s.json" % sym)
+            if not os.path.isfile(path):
+                continue
+            rows = parse_pit(json.loads(_read(path)))
+        else:
+            try:
+                rows = fetch_pit(session, sym, since, today)
+            except InsidersError as exc:
+                notes.append("PIT %s: %s" % (sym, exc))
+                continue
+        signals += signals_for(sym, [r for r in rows if r["symbol"] == sym], since, today, args.cluster)
+    for s in signals:
+        try:
+            bars = [b for b in load_daily(session, s["symbol"], args.daily) if b["d"] <= today]
+            s["context"] = price_context(bars, s.get("value_inr"), s.get("avg_price"))
+        except InsidersError as exc:
+            notes.append(str(exc))
+    listings = load_json(args.listings, {}) if args.listings else {}
+    ev = overhang_events(signals, listings, today)
+    n_ev = merge_events(args.events, ev) if ev and not args.dry_run else 0
+    doc = {"created_by": "india-insiders", "date": today, "since": since, "symbols": len(syms),
+           "signals": signals, "notes": notes}
+    if not args.dry_run:
+        save_json(args.out, doc)
+    if args.json:
+        print(json.dumps(dict(doc, events_added=n_ev), indent=2, ensure_ascii=False))
+        return 0 if signals else 1
+    print("Insider sweep: %d symbols, PIT filings %s to %s: %d signal%s." % (
+        len(syms), since, today, len(signals), "" if len(signals) == 1 else "s"))
+    for s in sorted(signals, key=lambda x: (not x["positive"], x["symbol"])):
+        c = s.get("context") or {}
+        bits = []
+        if c.get("days_of_adv") is not None:
+            bits.append("%.2f days of volume" % c["days_of_adv"])
+        if c.get("vs_last_close_pct") is not None:
+            bits.append("their price %s, now %+.1f %%" % (rupees(s["avg_price"], 2), c["vs_last_close_pct"]))
+        if c.get("pos_in_52w_pct") is not None:
+            bits.append("%.0f %% up its 52-week range" % c["pos_in_52w_pct"])
+        print("  %s %-12s %-15s %s  %s%s" % ("+" if s["positive"] else "-", s["symbol"], s["kind"], s["date"],
+                                            s.get("who") or "", ("  (" + "; ".join(bits) + ")") if bits else ""))
+    if ev:
+        print("Overhang: %d row%s for trader-in/events.json (%d new): india-risk and india-exit see them in a "
+              "swing's hold." % (len(ev), "" if len(ev) == 1 else "s", n_ev))
+    for n in notes[:10]:
+        print("note: " + n)
+    if not args.dry_run:
+        print("Wrote %s (india-scanner swing shows these next to its hits)." % args.out)
+    print(NOTE_PIT)
+    return 0 if signals else 1
+
+
 def _parser():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd")
@@ -839,6 +1051,22 @@ def _parser():
     p.add_argument("--to", dest="until", type=_iso_arg, help="the window's last day (default today)")
     p.add_argument("--cluster", type=int, default=CLUSTER_MIN, help="different insiders that make a cluster")
     p.add_argument("--offline", metavar="FILE", help="a saved corporates-pit JSON")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("sweep", help="swing: insider signals across a universe (NIFTY 500) -> insider-signals.json")
+    p.add_argument("--symbols", nargs="*", help="these symbols instead of the universe file")
+    p.add_argument("--universe", default="trader-in/universe.txt",
+                   help="india-scanner universe --index nifty500 writes it")
+    p.add_argument("--days", type=int, default=30, help="look back this many calendar days (default 30)")
+    p.add_argument("--cluster", type=int, default=CLUSTER_MIN)
+    p.add_argument("--limit", type=int, help="only the first N symbols")
+    p.add_argument("--daily", metavar="FILE", help="saved Yahoo daily charts (bundle) for the price context")
+    p.add_argument("--listings", metavar="FILE", help="{\"SYMBOL\": \"listing date\"}: IPO lock-in ends to events.json")
+    p.add_argument("--events", default="trader-in/events.json")
+    p.add_argument("--out", default=SIGNALS_OUT)
+    p.add_argument("--today", type=_iso_arg)
+    p.add_argument("--offline", metavar="DIR", help="folder of pit-<SYMBOL>.json files")
+    p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("investors", help="the saved list of investor names to follow")
@@ -904,6 +1132,10 @@ def main(argv=None):
 
 def _run(args):
     session = Session()
+    if args.cmd == "sweep":
+        if args.days <= 0 or args.cluster <= 0:
+            raise InsidersError("--days and --cluster must be above 0")
+        return run_sweep(args, session)
 
     if args.cmd == "investors":
         data = load_json(args.investors_file, {}) or {}

@@ -8,7 +8,7 @@ description: >-
   up by name. Alerts once per new filing or deal, turns each into clean rows (who, category, action,
   shares, value in ₹, holding before and after, mode, dates, delay), summarizes net open-market
   insider buying by category with a cluster-buying flag (gifts, pledges and ESOPs excluded), matches
-  investor names loosely and flags stocks you hold. Use when the user says "what is Kacholia
+  investor names loosely and flags stocks you hold. Sweep: NIFTY 500 signals with size context. Use when the user says "what is Kacholia
   buying", "promoter buying", "insider trades in RELIANCE", "insider summary", "bulk deals today",
   "block deals", "track Vijay Kedia", or "alert me when promoters sell".
 argument-hint: "[SYMBOL | investor name] [--from YYYY-MM-DD]"
@@ -175,6 +175,35 @@ it.
   `bseindia.com` in their browser.
 - SAST (takeover code) disclosures, shareholding patterns and mutual fund
   monthly portfolios also show big holders, with longer delays. Not read here.
+
+## Swing: the sweep, size and price context, overhang
+
+**The sweep.** `insiders.py sweep` reads the SEBI PIT filings of every symbol in
+`trader-in/universe.txt` (`india-scanner universe --index nifty500`), or `--symbols`, over the last
+`--days` (default 30). It runs at one NSE request a second, about 9 minutes for 500 names. It writes
+`trader-in/insider-signals.json`, which india-scanner's swing overlay shows. The signals:
+- `cluster_buy`: `--cluster` or more different insiders buying on the market;
+- `promoter_buy`: net promoter buying on the market;
+- `cluster_sell`;
+- `pledge_created` and `pledge_invoked`.
+
+**Size and price.** Each signal comes with its size and price context:
+- its rupees as days of 20-day average turnover;
+- the insiders' average price against the last close;
+- where the stock sits in its 52-week range.
+
+For a deal on a given day, the price is also set against that day's close and its typical price
+(high + low + close) / 3, a stand-in for VWAP.
+
+**Overhang.** A pledge invocation, and the IPO lock-in ends from `--listings FILE`
+(`{"SYMBOL": "listing date"}`), go into `trader-in/events.json`. The lock-ins: anchors at 30 and 90
+days, pre-IPO holders at 6 months, the promoters' minimum contribution at 18 months.
+india-exit, india-risk and india-alerts then see them inside a swing's hold. OFS dates are not
+detected automatically: add them to events.json yourself.
+
+```
+python3 insiders.py sweep --days 30
+```
 
 ## What it never does
 

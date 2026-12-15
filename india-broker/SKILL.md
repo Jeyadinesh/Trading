@@ -8,7 +8,7 @@ description: >-
   word, then Claude's Allow once card asks again. Reconciles live positions and orders to find
   orphan stop legs, builds panic and flat-by sell tickets, replays paper orders on real candles, and
   keeps a trade journal (win rate, R per setup). Covers connecting the hosted Kite MCP and setting
-  order tools to "Needs approval". Use when the user says "place the order", "buy it", "send it to
+  order tools to "Needs approval". Swing: CNC holdings, GTT checks and trailing a stop up. Use when the user says "place the order", "buy it", "send it to
   Zerodha", "close my position", "square off", "get me out", "reconcile", "panic", "my journal",
   "connect Kite", or after /india-risk passes.
 argument-hint: "[order number]"
@@ -248,6 +248,34 @@ buttons, Allow once and Deny. The `why`, the `plan` and the `exit_plan` stay
 in the file; they are never part of the entry call. RELIANCE is a CAS stock: Zerodha would square off
 its MIS at 15:12, so at 15:10 (the plan's flat-by) the flatten
 ticket SELL 30 RELIANCE MARKET MIS passes india-risk as an exit.
+
+## Swing: CNC holdings, GTT stops, trailing and the journal
+
+**Fills.** A filled buy keeps the plan on the position in `trader-in/portfolio.json`: stop, target,
+horizon, `max_hold_until`, `valid_until`, setup, catalyst and the management rules.
+
+**Reconcile.** `ticket.py reconcile --holdings FILE --gtts FILE --kite-ltp FILE` takes the saved
+Kite `get_holdings`, `get_gtts` and `get_ltp` answers and checks every CNC holding:
+- it has an ACTIVE GTT;
+- the GTT covers all the shares;
+- the GTT stop is not under the plan's stop.
+
+A GTT that triggered but whose LIMIT sell sits above the market has not filled. That is a gap
+through the stop: the shares are unprotected. Reconcile says GAP and gives the `cancel_order` call;
+selling is then a flatten ticket.
+
+**Trail.** `ticket.py trail --symbol S --to breakeven | ma20 | chandelier:3 | --new-stop P` moves a
+CNC stop UP, never down, and never to or above the market. Without `--to` it uses the plan's own trail rule. It
+prints the exact `modify_gtt_order`
+call (with the GTT's `trigger_id` from `--gtts`).
+- Only the user's plain yes, passed word for word with `--reply`, counts.
+- Paper: it moves the portfolio's stop.
+- Live: Claude calls Kite, then `ticket.py trail --applied --new-stop P` records it.
+
+**Journal.** The journal matches a buy and a sell days apart as one trade, keyed on the exit day.
+- Each trade shows the sessions held, horizon, catalyst and product.
+- With `--daily FILE`, it also shows the worst (MAE) and best (MFE) excursion in R.
+- `--horizon swing` filters. The summary groups by horizon, catalyst and setup.
 
 ## What it never does
 

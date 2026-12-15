@@ -945,7 +945,15 @@ def circuits(prev_close, band):
 
 # ---------------------------------------------------------------- rules
 
-RULE_TYPES = {"above", "below", "stop", "target", "pct_move", "circuit", "opening_bell", "pre_open", "time"}
+RULE_TYPES = {"above", "below", "stop", "target", "pct_move", "circuit", "opening_bell", "pre_open", "time",
+              "close_below", "close_above", "gap_open"}
+PRICE_TYPES = ("above", "below", "stop", "target", "close_below", "close_above", "gap_open")
+GAP_CHECK_END = datetime.time(10, 0)    # gap_open: rings from the pre-open match to 10:00
+EVENT_WORDS = {"results": "results", "board_meeting": "a board meeting", "ex_date": "an ex-date",
+               "agm": "an AGM", "egm": "an EGM", "split": "a split", "bonus": "a bonus",
+               "lockin_expiry": "an IPO lock-in expiry", "ofs": "an OFS", "pledge_invoked": "a pledge invocation",
+               "rbi_mpc": "the RBI policy", "budget": "the Union Budget", "fomc": "the US Fed (FOMC)",
+               "cpi": "the CPI print", "fo_expiry": "the F&O expiry"}
 NO_QUOTE = {"opening_bell", "pre_open", "time"}
 
 
@@ -964,19 +972,25 @@ def validate(rule):
         raise AlertError("rule %s needs a symbol" % rule.get("id"))
     if rule.get("exchange") and rule["exchange"] not in ("NSE", "BSE"):
         raise AlertError("rule %s: exchange must be NSE or BSE" % rule.get("id"))
-    if t in ("above", "below", "stop", "target") and not isinstance(rule.get("price"), (int, float)):
+    if t in PRICE_TYPES and not isinstance(rule.get("price"), (int, float)):
         raise AlertError("rule %s needs a numeric price" % rule.get("id"))
     if t == "pct_move" and not isinstance(rule.get("pct"), (int, float)):
         raise AlertError("rule %s needs a numeric pct" % rule.get("id"))
     if t == "time" and _hhmm(rule.get("at")) is None:
         raise AlertError("rule %s needs \"at\" as an IST time like \"15:10\"" % rule.get("id"))
-    if rule.get("date") and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(rule["date"])):
-        raise AlertError("rule %s: date must be YYYY-MM-DD" % rule.get("id"))
+    for k in ("date", "from", "until"):
+        if rule.get(k) and not re.match(r"^\d{4}-\d{2}-\d{2}$", str(rule[k])):
+            raise AlertError("rule %s: %s must be YYYY-MM-DD" % (rule.get("id"), k))
 
 
 def active(rule, today):
-    """A rule with a "date" is watched on that IST date only."""
-    return not rule.get("date") or str(rule["date"]) == today
+    """A rule with a "date" is watched on that IST date only; one with "from" / "until" (a swing held for
+    days) on every day in that window."""
+    if rule.get("date"):
+        return str(rule["date"]) == today
+    if rule.get("from") and today < str(rule["from"]):
+        return False
+    return not rule.get("until") or today <= str(rule["until"])
 
 
 def _rang_today(stamp, today):
@@ -1075,6 +1089,41 @@ def evaluate(rules, quotes, status, state, now_utc):
         if not q:
             continue
         p = q["price"]
+        if typ in ("close_below", "close_above"):
+            # judged on the day's close: only after 15:30 on a trading day, so an intraday dip does not count
+            if not status.get("opens") or local.time() < CLOSE or rid in rung:
+                continue
+            hit = p <= r["price"] if typ == "close_below" else p >= r["price"]
+            if hit:
+                note = (" (" + r["note"] + ")") if r.get("note") else ""
+                rings.append({"id": rid, "symbol": sym, "message": (
+                    "%s closed at %s (%s), %s %s%s. Your plan acts on the close: sell at the next open or in "
+                    "the 15:40-16:00 closing session (ticket.py flatten --symbol %s --product CNC, india-risk, "
+                    "your yes)." % (sym, inr(p), src_label(q), "at or under" if typ == "close_below" else
+                                    "at or over", inr(r["price"]), note, sym))})
+                rung[rid] = stamp
+            continue
+        if typ == "gap_open":
+            # the pre-open / opening check for a swing held overnight: did it open through (or near) the stop?
+            if not status.get("opens") or local.time() < PRE_OPEN_END or local.time() >= GAP_CHECK_END \
+                    or _rang_today(rung.get(rid), today):
+                continue
+            o = q.get("open") or p
+            near = float(r.get("near_pct", 1.0))
+            stop = float(r["price"])
+            if o <= stop:
+                msg = ("GAP: %s opened at %s, through your stop %s (%.2f%% under it). A GTT stop's LIMIT order "
+                       "may sit above the market and not fill: check get_orders now and run ticket.py reconcile "
+                       "--holdings --gtts; to sell: ticket.py flatten --symbol %s --product CNC."
+                       % (sym, inr(o), inr(stop), 100 * (1 - o / stop), sym))
+            elif o <= stop * (1 + near / 100.0):
+                msg = ("%s opened at %s, within %s%% of your stop %s. Watch it: the stop may trigger today."
+                       % (sym, inr(o), _n(near), inr(stop)))
+            else:
+                continue
+            rings.append({"id": rid, "symbol": sym, "message": msg})
+            rung[rid] = stamp
+            continue
         if typ in ("above", "below"):
             hit = p >= r["price"] if typ == "above" else p <= r["price"]
             touch = None
@@ -1148,12 +1197,101 @@ def _minus(hhmm, minutes):
     return t.strftime("%H:%M")
 
 
-def rules_from_plan(plan, cfg_flat_by=None, cas=None, today=None):
+def session_offset(d, n, cal=FALLBACK):
+    """The trading session n sessions before (n > 0) or after (n < 0) day d, by the NSE calendar."""
+    step = -1 if n > 0 else 1
+    left, cur = abs(n), d
+    for _ in range(400):
+        if left == 0:
+            return cur
+        cur += datetime.timedelta(days=step)
+        if trading_day(cur, cal)[0]:
+            left -= 1
+    return cur
+
+
+def swing_rules(plan, cal=FALLBACK, today=None, event_sessions=1, events=()):
+    """A swing (CNC, held for days) -> rules watched every day until max_hold_until, with no flat-by:
+    the stop (on an intraday touch, or on the daily close when stop_basis is "close"), the target, an
+    opening gap check against the stop, the time stop and the last day of the hold as dated reminders,
+    the trail level (a close under it), and a countdown before each event in the hold."""
+    sym, exch = parse_symbol(plan["symbol"], plan.get("exchange"))
+    base = sym.lower()
+    start = str(plan.get("date") or plan.get("entry_date") or today or "")
+    until = str(plan.get("max_hold_until") or "")
+    win = {k: v for k, v in (("from", start), ("until", until)) if v}
+    out = []
+    stop, target = plan.get("stop"), plan.get("target")
+    if not isinstance(stop, (int, float)) or stop <= 0:
+        raise AlertError("the plan has no stop (run india-exit)")
+    if str(plan.get("stop_basis") or "intraday") == "close":
+        out.append(dict({"id": "%s-swing-stop" % base, "symbol": sym, "exchange": exch, "type": "close_below",
+                         "price": float(stop), "note": "swing stop, on a daily close"}, **win))
+    else:
+        out.append(dict({"id": "%s-swing-stop" % base, "symbol": sym, "exchange": exch, "type": "stop",
+                         "price": float(stop), "note": "swing stop (the GTT's trigger)"}, **win))
+    if isinstance(target, (int, float)) and target > 0:
+        out.append(dict({"id": "%s-swing-target" % base, "symbol": sym, "exchange": exch, "type": "target",
+                         "price": float(target), "note": "swing target (the GTT's upper leg)"}, **win))
+    out.append(dict({"id": "%s-swing-gap" % base, "symbol": sym, "exchange": exch, "type": "gap_open",
+                     "price": float(stop), "near_pct": 1.0}, **win))
+    m = plan.get("manage") if isinstance(plan.get("manage"), dict) else {}
+    tr = m.get("trail") if isinstance(m.get("trail"), dict) else None
+    entry = plan.get("entry")
+    if tr and isinstance(tr.get("level_now"), (int, float)) and tr["level_now"] > stop and tr.get("active", True) \
+            and (not isinstance(entry, (int, float)) or tr["level_now"] < entry):
+        what = ("the %s-day average" % tr.get("n")) if tr.get("kind") == "close_below_ma" else "the chandelier"
+        out.append(dict({"id": "%s-swing-trail" % base, "symbol": sym, "exchange": exch, "type": "close_below",
+                         "price": float(tr["level_now"]),
+                         "note": "trail: a close under %s; move the stop up daily with ticket.py trail" % what},
+                        **win))
+    ts = m.get("time_stop") if isinstance(m.get("time_stop"), dict) else None
+    if ts and ts.get("by"):
+        out.append({"id": "%s-swing-time-stop" % base, "symbol": sym, "exchange": exch, "type": "time",
+                    "at": "15:00", "date": str(ts["by"]),
+                    "label": "time stop: %s has had %s sessions; if it is not at or above %s (+%sR) by today's "
+                             "close, your plan is to get out" % (sym, ts.get("sessions", "?"),
+                                                                inr(ts.get("price") or plan.get("entry") or stop),
+                                                                _n(ts.get("min_r", 0)))})
+    if until:
+        out.append({"id": "%s-swing-max-hold" % base, "symbol": sym, "exchange": exch, "type": "time",
+                    "at": "15:00", "date": until,
+                    "label": "last day of the %s swing (max hold): sell before the close (ticket.py flatten "
+                             "--symbol %s --product CNC) or re-plan it with india-exit" % (sym, sym)})
+    seen = set()
+    for e in list(plan.get("events_in_hold") or []) + list(events or ()):
+        if not isinstance(e, dict) or not e.get("date"):
+            continue
+        es = str(e.get("symbol") or sym).upper()
+        if es not in (sym, "*") or (str(e["date"]), e.get("type")) in seen:
+            continue
+        if until and str(e["date"]) > until or start and str(e["date"]) < start:
+            continue
+        seen.add((str(e["date"]), e.get("type")))
+        try:
+            ed = datetime.date.fromisoformat(str(e["date"]))
+        except ValueError:
+            continue
+        ring_on = session_offset(ed, max(1, int(event_sessions)), cal)
+        word = EVENT_WORDS.get(e.get("type"), str(e.get("type") or "an event").replace("_", " "))
+        out.append({"id": "%s-event-%s-%s" % (base, e.get("type") or "event", e["date"]), "symbol": sym,
+                    "exchange": exch, "type": "time", "at": "09:05", "date": ring_on.isoformat(),
+                    "label": "%s%s on %s (%d session%s away)%s: decide now whether to hold the %s swing through "
+                             "it, cut it, or tighten the stop" % (
+                                 word[:1].upper() + word[1:], "" if es == "*" else " for " + sym, e["date"],
+                                 int(event_sessions), "" if int(event_sessions) == 1 else "s",
+                                 (" (" + e["note"] + ")") if e.get("note") else "", sym)})
+    return out
+
+
+def rules_from_plan(plan, cfg_flat_by=None, cas=None, today=None, cal=FALLBACK, event_sessions=1, events=()):
     """trader-in/plan.json -> a stop alert, a target alert and a flat-by time alert, for the plan's day.
     flat_by "auto" (or none) = the symbol's default (15:00 CAS, 15:10 non-CAS); a flat_by at or after
     the symbol's Zerodha square-off is clamped to that default (plan_warnings says so)."""
     if not isinstance(plan, dict) or not plan.get("symbol"):
         raise AlertError("the plan has no symbol (run india-exit first)")
+    if plan.get("horizon") == "swing":
+        return swing_rules(plan, cal, today, event_sessions, events)
     sym, exch = parse_symbol(plan["symbol"], plan.get("exchange"))
     out = []
     for key, typ, word in (("stop", "stop", "plan stop"), ("target", "target", "plan target")):
@@ -1218,6 +1356,15 @@ def manage_rules(plan, sym, exch):
 
 
 def plan_warnings(plan, rules, cas=None):
+    if plan.get("horizon") == "swing":
+        out = []
+        if not plan.get("max_hold_until"):
+            out.append("the swing plan has no max_hold_until: its alerts never expire. Re-run india-exit "
+                       "--horizon swing")
+        if any(r["type"] == "close_below" for r in rules):
+            out.append("close-basis rules ring only after 15:30: run alerts.py check once after the close "
+                       "every trading day the swing is held")
+        return out
     r = rules[-1]
     out = []
     if r.get("clamped_from"):
@@ -1524,7 +1671,10 @@ def cmd_add(a):
         now = parse_now(None)
         cas = _cas_for(a, parse_symbol(plan.get("symbol", ""), plan.get("exchange"))[0], now) \
             if plan.get("symbol") else None
-        new = rules_from_plan(plan, (cfg or {}).get("flat_by"), cas)
+        cal = _calendar(a, now)[0] if plan.get("horizon") == "swing" else FALLBACK
+        evs = _events(a.events) if plan.get("horizon") == "swing" else ()
+        new = rules_from_plan(plan, (cfg or {}).get("flat_by"), cas, cal=cal, event_sessions=a.event_sessions,
+                              events=evs)
         added = _stamp(parse_now(getattr(a, "now", None)))
         for r in new:
             if r.get("type") in ("above", "below", "stop", "target"):
@@ -1541,9 +1691,49 @@ def cmd_add(a):
             print("Added %s: %s" % (r["id"], json.dumps(r)))
         for w in plan_warnings(plan, new, cas):
             print("warning: " + w)
+        if plan.get("horizon") == "swing":
+            print("Swing: these rules stay on every trading day to %s. Run alerts.py check at 09:10 (the gap "
+                  "check), a few times in the day, and once after 15:30 (close-basis rules). The two-leg GTT at "
+                  "Zerodha is what actually stops you out, not these alerts." % (plan.get("max_hold_until") or "?"))
+            return 0
         print("Run alerts.py check every few minutes while the trade is open (a scheduled task or /loop). "
               "Yahoo quotes are delayed; with a broker MCP connected, pass its get_ltp price with --price. "
               "The SL-M and LIMIT orders at Zerodha are what actually stop you out, not these alerts.")
+        return 0
+    if a.holdings_swing:
+        pf = _read(a.portfolio, None)
+        if not isinstance(pf, dict):
+            raise AlertError("no portfolio at %s" % a.portfolio)
+        now = parse_now(getattr(a, "now", None))
+        cal = _calendar(a, now)[0]
+        evs = _events(a.events)
+        today = to_ist(now).date().isoformat()
+        new, skipped = [], []
+        for pos in pf.get("positions", []):
+            sym = pos.get("ticker") or pos.get("symbol")
+            swing = pos.get("horizon") == "swing" or str(pos.get("product") or "").upper() == "CNC"
+            if not sym or not swing or not (pos.get("shares") or 0) > 0:
+                continue
+            if not isinstance(pos.get("stop"), (int, float)):
+                skipped.append(str(sym))
+                continue
+            plan = {"symbol": sym, "exchange": pos.get("exchange"), "stop": pos["stop"], "target": pos.get("target"),
+                    "stop_basis": pos.get("stop_basis"), "max_hold_until": pos.get("max_hold_until"),
+                    "manage": pos.get("manage"), "entry_date": today, "horizon": "swing",
+                    "entry": (pos.get("lots") or [{}])[0].get("cost", 0) / float(pos["shares"])
+                    if pos.get("lots") else None}
+            new.extend(r for r in swing_rules(plan, cal, today, a.event_sessions, evs)
+                       if r["type"] != "time" or r.get("date", "") >= today)
+        if not new and not skipped:
+            raise AlertError("no CNC / swing holdings in %s" % a.portfolio)
+        ids = {r["id"] for r in new}
+        doc["rules"] = [r for r in doc["rules"] if r.get("id") not in ids] + new
+        _write(a.rules, doc)
+        for r in new:
+            print("Added %s: %s" % (r["id"], json.dumps(r)))
+        for s_ in skipped:
+            print("warning: %s is held with no stop in %s: no stop alert. Set one (ticket.py trail --new-stop) "
+                  "and place its GTT." % (s_, a.portfolio))
         return 0
     if a.opening_bell:
         rule = {"id": a.id or "opening-bell", "type": "opening_bell"}
@@ -1607,6 +1797,8 @@ def cmd_add(a):
             rule["note"] = a.note
     if a.date:
         rule["date"] = a.date
+    if a.until:
+        rule["until"] = a.until
     if rule.get("type") in ("above", "below", "stop", "target"):
         rule["added_at"] = _stamp(parse_now(getattr(a, "now", None)))   # for the path-aware check
     validate(rule)
@@ -1616,6 +1808,13 @@ def cmd_add(a):
     _write(a.rules, doc)
     print("Added %s: %s" % (rule["id"], json.dumps(rule)))
     return 0
+
+
+def _events(path):
+    """trader-in/events.json -> [{"symbol", "date", "type", "note"}] (symbol "*" = market-wide)."""
+    doc = _read(path, {}) if path else {}
+    evs = doc.get("events", doc) if isinstance(doc, dict) else doc
+    return [e for e in (evs or []) if isinstance(e, dict) and e.get("date")]
 
 
 def _n(x):
@@ -1739,6 +1938,16 @@ def main(argv=None):
     p.add_argument("--refresh", action="store_true", help="fetch the F&O list again")
     p.add_argument("--label", help="what a time alert says, e.g. \"flat by\"")
     p.add_argument("--date", help="watch this rule on this IST date only (YYYY-MM-DD)")
+    p.add_argument("--now", help="pretend it is this time (no offset = IST)")
+    p.add_argument("--until", help="watch this rule every day to this IST date (YYYY-MM-DD), e.g. a swing's last day")
+    p.add_argument("--holdings-swing", action="store_true",
+                   help="swing: stop, target, opening-gap check, max-hold day and event countdowns for every CNC "
+                        "holding in the portfolio (its stop from india-broker)")
+    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--events", default="trader-in/events.json",
+                   help="results / ex-dates / market events: a reminder N sessions before each in the hold")
+    p.add_argument("--event-sessions", type=int, default=1, help="ring this many sessions before an event (default 1)")
+    p.add_argument("--holidays", default="trader-in/holidays.json", help="NSE holiday cache (session counting)")
     p.add_argument("--direction", choices=["up", "down"])
     p.add_argument("--rearm", action="store_true")
     p.add_argument("--note")

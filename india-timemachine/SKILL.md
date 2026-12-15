@@ -8,7 +8,7 @@ description: >-
   trade to 15:15, MIS square-off 15:12). Prints the odds of target first, stop first or neither by
   your flat-by time, the average R gross, net of Indian charges and with realistic fills (slippage,
   gaps through the stop), a 90 % confidence range (positive, negative or inconclusive), the effect
-  of a breakeven move, and one honest verdict. Use when the user says "run the time machine",
+  of a breakeven move, and one honest verdict. Also swing replays on daily bars and event studies. Use when the user says "run the time machine",
   "replay this trade", "what are the odds", "simulate this trade", "monte carlo", "backtest this
   setup", "is this a coin flip", "are charges eating my edge", or after /india-exit, before
   /india-budget.
@@ -267,6 +267,37 @@ setup, and it is what the user should hear before `/india-budget` sizes it.
   bar by bar, never tick by tick and never live.
 - Always say the seed, so any run can be repeated.
 - One plan per run. A changed entry, stop, target or date is a new run.
+
+## Swing: the daily engine and event studies
+
+`timemachine.py swing` replays a swing plan on daily bars: five years from Yahoo, or a saved chart
+or bundle with `--daily`.
+
+- **Replays.** 10,000 holds, each strung together from 5-session blocks of the stock's own past
+  (`--block`), up to the plan's hold.
+  - An open through the stop fills at the open (a gap fill).
+  - A day that touches both the stop and the target counts as the stop.
+  - With `stop_basis: "close"` only the close counts.
+- **Net R.** Delivery charges and the DP charge come out of every trade.
+- **History.** Every past session is also used as an entry, with the plan's stop and target
+  distances. Those results are split by regime: NIFTY over or under its 200-day average.
+- **`--peers TCS,INFY`** runs the same plan on peers, one by one and pooled.
+- **Evidence.** The 90 % interval on net R comes from resampling the history, and india-budget and
+  india-risk read it as evidence (`--write`).
+
+`timemachine.py event SYMBOL --dates ... | --events FILE --type results` is an event study. For each
+event it gives:
+- the event-day gap;
+- the range in daily ATRs;
+- the return over 1, 5, 10 and 20 sessions from the close before the event;
+- the same returns less NIFTY, and less the sector index (`--sector ^CNXIT`).
+
+A day the market was shut moves to the next session.
+
+```
+python3 timemachine.py swing --peers TCS,INFY --write
+python3 timemachine.py event INFY --dates 2026-01-15,2026-04-16,2026-07-16,2026-10-15 --sector ^CNXIT
+```
 
 ## What it never does
 

@@ -96,7 +96,24 @@ DEFAULTS = {
     "slippage_bps": 0,
     "max_chase_r": 0.1,
     "negative_evidence_risk_pct": 50,
+    "dp_charge_inr": 15.93,
+    "swing": None,
 }
+# A swing (CNC, held for days) plan uses these unless config "swing" sets them. Each key that is also a
+# top-level limit (max_loss_per_trade_inr, max_position_pct, max_order_inr, min_reward_risk, slippage_bps)
+# overrides it for swing plans only.
+SWING_DEFAULTS = {
+    "max_position_pct": 25,
+    "max_positions": 5,
+    "max_portfolio_heat_pct": 5.0,       # the most of the budget at risk at the stops of all open positions
+    "max_sector_risk_pct": 2.5,          # the most of the budget at risk in one industry (trader-in/sectors.json)
+    "gap_loss_x": 2.0,                   # max_gap_loss_inr defaults to this x the max loss per trade
+    "max_gap_loss_inr": None,
+    "event_hold_risk_pct": 50,           # a results date (or another gap event) inside the hold: risk this % (0 = refuse)
+}
+SWING_OVERRIDES = ("max_loss_per_trade_inr", "max_position_pct", "max_order_inr", "min_reward_risk", "slippage_bps")
+GAP_EVENT_TYPES = {"results", "board_meeting", "ex_date", "dividend", "bonus", "split", "lockin_expiry", "ofs",
+                   "rbi_mpc", "budget", "fomc", "cpi", "gdp", "macro", "pledge_invoked"}
 EPS = 1e-9
 FRESH_MINUTES = 15
 ORDER_TAG = "indiabudget"          # Kite: alphanumeric, max 20 characters
@@ -343,12 +360,15 @@ def round_to_tick(price, mode="nearest", tick=None):
     return round(k * t / 100.0, 2)
 
 
-def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
+DP_CHARGE = 15.93     # Zerodha's DP charge, Rs 13.50 + GST per scrip on a day a delivery (CNC) sell leaves the demat
+
+
+def charges(buy_value, sell_value, product="MIS", exchange="NSE", dp=None):
     """Indian equity round-trip charges in rupees, Zerodha's list as of 2026-10: check your broker's
     charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
     0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
     SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
+    brokerage + exchange + SEBI. DP charge on a delivery sell: Rs 13.50 + GST per scrip a day (dp)."""
     intraday = str(product).upper() != "CNC"
     turnover = buy_value + sell_value
     brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
@@ -357,7 +377,9 @@ def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     sebi = 0.000001 * turnover
     stamp = (0.00003 if intraday else 0.00015) * buy_value
     gst = 0.18 * (brokerage + exch + sebi)
-    parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
+    dp_inr = (DP_CHARGE if dp is None else float(dp)) if (not intraday and sell_value > 0) else 0.0
+    parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst,
+             "dp": dp_inr}
     out = {k: round(v, 2) for k, v in parts.items()}
     out["total"] = round(sum(parts.values()), 2)
     return out
@@ -548,6 +570,51 @@ def day_state(state, today, cfg):
             "mode": "realized" if realized_mode else "committed"}
 
 
+def load_sectors(path):
+    """trader-in/sectors.json (india-scanner writes it from NSE's index files) -> {SYMBOL: industry}."""
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        doc = read_json(path, "sectors")
+    except SizeError:
+        return {}
+    rows = (doc or {}).get("symbols", doc) if isinstance(doc, dict) else {}
+    out = {}
+    for k, v in (rows or {}).items():
+        ind = v.get("industry") if isinstance(v, dict) else v
+        if ind:
+            out[str(k).upper()] = str(ind)
+    return out
+
+
+def open_book(portfolio, prices=None, sectors=None, symbol=None):
+    """The risk already open at the stops of every held position (trader-in/portfolio.json, whose positions
+    carry the plan's "stop" once india-broker records the fill): {"heat", "rows", "no_stop", "sector_risk",
+    "sector_of"}. Price: a fresh price from prices.json when there is one, else the average cost."""
+    prices, sectors = prices or {}, sectors or {}
+    rows, no_stop, by_sec, heat = [], [], {}, 0.0
+    for p in (portfolio or {}).get("positions", []) if isinstance(portfolio, dict) else []:
+        sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+        sh = _f(p.get("shares")) or 0.0
+        if not sym or sh <= 0:
+            continue
+        cost = sum(_f(l.get("cost")) or 0 for l in p.get("lots", [])) or None
+        px = _f(prices.get(sym)) or ((cost / sh) if cost else _f(p.get("avg_price")))
+        stop = _f(p.get("stop"))
+        risk = round(sh * max(0.0, (px or 0) - stop), 2) if stop is not None and px else None
+        if risk is None:
+            no_stop.append(sym)
+        else:
+            heat += risk
+            sec = sectors.get(sym)
+            if sec:
+                by_sec[sec] = round(by_sec.get(sec, 0.0) + risk, 2)
+        rows.append({"symbol": sym, "shares": sh, "price": px, "stop": stop, "risk": risk,
+                     "product": p.get("product"), "max_hold_until": p.get("max_hold_until")})
+    return {"heat": round(heat, 2), "rows": rows, "no_stop": no_stop, "sector_risk": by_sec,
+            "sector_of": sectors.get(str(symbol or "").upper())}
+
+
 def evidence_r(doc, plan):
     """(net R to judge, words) from the time-machine run for THIS plan (trader-in/timemachine.json), or (None, why)."""
     if not isinstance(doc, dict) or not isinstance(doc.get("plan"), dict) or not isinstance(plan, dict):
@@ -568,7 +635,7 @@ def evidence_r(doc, plan):
 
 
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None, price_source="yahoo",
-               fo=None, cas_flag=None, broker_inst=None, day=None, evidence=None):
+               fo=None, cas_flag=None, broker_inst=None, day=None, evidence=None, book=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit  the limit price for a LIMIT order (None = MARKET)
@@ -579,9 +646,18 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     fo / cas_flag  the NSE F&O list (a set) and --cas yes|no: the closing-auction (CAS) session rules
     broker_inst  this symbol's row from a broker instrument-lookup file (e.g. Kite's search_instruments) for TODAY (tick, circuit limits)
     day          day_state(): what today has used of the daily loss limit (adds the "day left" limit)
-    evidence     evidence_r(): (net R, words) from the time-machine run for this plan (adds the "evidence" limit)"""
+    evidence     evidence_r(): (net R, words) from the time-machine run for this plan (adds the "evidence" limit)
+    book         open_book(): the risk already open at the stops of held positions (swing: "book left",
+                 "sector left" and max_positions)"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    swing = isinstance(plan, dict) and str(plan.get("horizon") or "").lower() == "swing"
+    sw = dict(SWING_DEFAULTS)
+    if swing:
+        sw.update(c.get("swing") or {})
+        for k in SWING_OVERRIDES:
+            if sw.get(k) is not None:
+                c[k] = sw[k]
     if not isinstance(plan, dict):
         raise SizeError("the plan is not a JSON object")
     sym, exchange = parse_symbol(plan.get("symbol"), plan.get("exchange") or c.get("exchange"))
@@ -589,13 +665,18 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         raise SizeError("the plan has no symbol (run india-exit)")
     if exchange not in ("NSE", "BSE"):
         raise SizeError("this pack trades NSE and BSE equities only; the plan says %r" % exchange)
-    product = str(plan.get("product") or c.get("product") or "MIS").upper()
+    product = "CNC" if swing else str(plan.get("product") or c.get("product") or "MIS").upper()
     if product not in ("MIS", "CNC"):
         raise SizeError("product must be MIS (intraday) or CNC (delivery), got %r" % product)
     side = str(plan.get("side") or "buy").strip().lower()
     if side != "buy":
         raise SizeError("this pack sizes long (buy) day trades only; the plan says %r" % side)
-    if today and plan.get("date") and str(plan["date"]) != today:
+    if swing and today and plan.get("date"):
+        vu = str(plan.get("valid_until") or plan["date"])
+        if today > vu:
+            raise SizeError("the swing setup expired: the plan was valid until %s and today is %s in IST. Make a "
+                            "new plan with india-exit" % (vu, today))
+    elif today and plan.get("date") and str(plan["date"]) != today:
         raise SizeError("the plan is for %s and today is %s in IST: make a new plan with india-exit"
                         % (plan["date"], today))
     entry_plan, stop, target = _f(plan.get("entry")), _f(plan.get("stop")), _f(plan.get("target"))
@@ -623,7 +704,10 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     if cas is None:
         warns.append("CAS status of %s unknown (no F&O list): using the stricter CAS rules, Zerodha square-off "
                      "%s" % (sym, rules["square_off"]))
-    flat_by, fw = resolve_flat_by(plan.get("flat_by") or c.get("flat_by"), rules)
+    if swing:
+        flat_by, fw = None, None
+    else:
+        flat_by, fw = resolve_flat_by(plan.get("flat_by") or c.get("flat_by"), rules)
     if fw:
         warns.append(fw)
     btick = (broker_inst or {}).get("tick") or None
@@ -677,6 +761,57 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         limits.append({"name": "evidence", "inr": cut, "per": risk,
                        "shares": max_loss_shares(cut, ref, stop, product, exchange, slip) if cut > 0 else 0,
                        "how": "%s%% of the max loss: %s is below zero" % (_num(pct), evidence[1])})
+    refuse_first = None
+    gap_loss = None
+    if swing:
+        gap_r = _f(plan.get("gap_risk_r"))
+        max_gap = _f(sw.get("max_gap_loss_inr"))
+        if max_gap is None and max_loss:
+            max_gap = round(max_loss * float(sw.get("gap_loss_x") or 2.0), 2)
+        if gap_r and gap_r > 1 and max_gap:
+            per = risk * gap_r
+            eff_stop = max(0.01, ref - per)
+            n = max_loss_shares(max_gap, ref, eff_stop, product, exchange, slip)
+            limits.append({"name": "gap", "inr": max_gap, "per": round(per, 2), "shares": n,
+                           "how": "%s if it opens through the stop by its 1-in-20 gap (%.2fR = %s a share)"
+                                  % (money(max_gap), gap_r, _p(round(per, 2)))})
+            gap_loss = {"gap_r": gap_r, "per_share": round(per, 2), "eff_stop": round(eff_stop, 2)}
+        evs = [e for e in (plan.get("events_in_hold") or []) if isinstance(e, dict) and e.get("type") in GAP_EVENT_TYPES]
+        if evs and max_loss:
+            pct = float(sw.get("event_hold_risk_pct") if sw.get("event_hold_risk_pct") is not None else 50)
+            what = ", ".join("%s %s" % (e.get("type", "event").replace("_", " "), e.get("date")) for e in evs[:3])
+            if pct <= 0:
+                refuse_first = ("%s inside the hold and your event_hold_risk_pct is 0: no swing entry across it. "
+                                "No order." % what)
+            else:
+                cut = round(max_loss * pct / 100.0, 2)
+                limits.append({"name": "event in hold", "inr": cut, "per": risk,
+                               "shares": max_loss_shares(cut, ref, stop, product, exchange, slip),
+                               "how": "%s%% of the max loss: %s inside the hold" % (_num(pct), what)})
+        if book is not None:
+            maxpos = int(sw.get("max_positions") or 0)
+            others = [r for r in book.get("rows", []) if r["symbol"] != sym]
+            if maxpos and len(others) >= maxpos:
+                refuse_first = ("%d positions already open (%s), your max_positions is %d. No order."
+                                % (len(others), ", ".join(r["symbol"] for r in others[:6]), maxpos))
+            heat_pct = _f(sw.get("max_portfolio_heat_pct"))
+            if heat_pct:
+                cap_h = round(budget * heat_pct / 100.0, 2)
+                left = round(cap_h - book.get("heat", 0.0), 2)
+                limits.append({"name": "book left", "inr": left, "per": risk,
+                               "shares": max_loss_shares(left, ref, stop, product, exchange, slip) if left > 0 else 0,
+                               "how": "%s%% of %s = %s, minus %s already at risk at your stops"
+                                      % (_num(heat_pct), money(budget), money(cap_h), money(book.get("heat", 0.0)))})
+            sec_pct = _f(sw.get("max_sector_risk_pct"))
+            sector = book.get("sector_of")
+            if sec_pct and sector:
+                cap_s = round(budget * sec_pct / 100.0, 2)
+                used = (book.get("sector_risk") or {}).get(sector, 0.0)
+                left = round(cap_s - used, 2)
+                limits.append({"name": "sector left", "inr": left, "per": risk,
+                               "shares": max_loss_shares(left, ref, stop, product, exchange, slip) if left > 0 else 0,
+                               "how": "%s%% of the budget in %s = %s, minus %s open there"
+                                      % (_num(sec_pct), sector, money(cap_s), money(used))})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
         cap = round(budget * cap_pct / 100.0, 2)
@@ -695,9 +830,11 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
     loss, ch = loss_at_stop(qty, ref, stop, product, exchange, slip)
-    refusal = None
+    refusal = refuse_first
     mcl = int(c.get("max_consecutive_losses") or 0)
-    if day and mcl and day["streak"] >= mcl:
+    if refusal:
+        pass
+    elif day and mcl and day["streak"] >= mcl:
         refusal = ("%d losing trades in a row today (your limit is %d): india-risk would block a new entry. "
                    "No order. Stop for the day." % (day["streak"], mcl))
     elif qty == 0 and bound[0] == "day left":
@@ -705,6 +842,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                    % (money(daily), money(max(daily - day["used"], 0))))
     elif qty == 0 and bound[0] == "evidence":
         refusal = "the evidence limit leaves less than one share. No order."
+    elif qty == 0 and bound[0] in ("gap", "event in hold", "book left", "sector left"):
+        refusal = ("the %s limit leaves less than one share (%s). No order."
+                   % (bound[0], limits[[l["name"] for l in limits].index(bound[0])]["how"]))
     elif qty == 0:
         if bound[0] == "max loss":
             one = loss_at_stop(1, ref, stop, product, exchange)[0]
@@ -741,12 +881,33 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "max_loss_per_trade_inr": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "charges": ch, "price_loss": round(qty * risk_c / 100.0, 2), "max_loss": loss,
         "slippage_bps": slip, "day": day, "evidence": list(evidence) if evidence else None,
-        "flat_by": flat_by,
+        "flat_by": flat_by, "horizon": "swing" if swing else "intraday",
+        "max_hold_until": plan.get("max_hold_until"), "valid_until": plan.get("valid_until"),
+        "stop_basis": plan.get("stop_basis"), "manage": plan.get("manage"),
+        "gap_loss": (dict(gap_loss, inr=loss_at_stop(qty, ref, gap_loss["eff_stop"], product, exchange, slip)[0])
+                     if gap_loss and qty > 0 else None),
+        "events_in_hold": plan.get("events_in_hold") or [], "book": book,
+        "gtt_stop_limit_pct": sw.get("gtt_stop_limit_pct") if swing else None,
         "order_type": "LIMIT" if limit is not None else "MARKET", "refusal": refusal,
     }
 
 
-def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG):
+def gtt_limit_pct(s):
+    """How far under the trigger the CNC GTT stop leg's LIMIT sits. A GTT places a LIMIT order, so after an
+    opening gap through the stop a 1 % limit can sit above the market and never fill. For a swing the limit
+    is set to cover the stock's 1-in-20 down gap ((gap_r - 1) x risk under the stop), at least 1 %, at most
+    8 %; gtt_stop_limit_pct in the swing config section overrides it."""
+    if s.get("gtt_stop_limit_pct") is not None:
+        return float(s["gtt_stop_limit_pct"])
+    g = s.get("gap_loss") or {}
+    gap_r, stop = _f(g.get("gap_r")), _f(s.get("stop"))
+    if s.get("horizon") != "swing" or not gap_r or not stop or gap_r <= 1:
+        return GTT_LIMIT_BELOW_PCT
+    pct = 100.0 * (gap_r - 1) * float(s.get("risk_per_share") or 0) / stop
+    return round(min(8.0, max(GTT_LIMIT_BELOW_PCT, pct)), 2)
+
+
+def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG, limit_pct=None):
     """The exit legs india-broker places AFTER the entry fills.
 
     MIS: a SL-M SELL (stop) and a LIMIT SELL (target), two place_order calls; when one fills the other
@@ -754,9 +915,11 @@ def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG):
     CNC: one place_gtt_order two-leg (OCO) SELL: upper = target, lower = stop. A GTT places a LIMIT
          order when triggered, so the stop leg's limit sits 1% under the trigger to give it room to fill."""
     if product == "CNC":
-        lower_limit = round_to_tick(stop * (1 - GTT_LIMIT_BELOW_PCT / 100.0), "down")
+        pct = GTT_LIMIT_BELOW_PCT if limit_pct is None else float(limit_pct)
+        lower_limit = round_to_tick(stop * (1 - pct / 100.0), "down")
         return {"kind": "gtt-oco",
                 "when": "after the entry fills (CNC): one GTT, two legs, whichever triggers first cancels the other",
+                "stop_limit_below_pct": pct,
                 "gtt": {"exchange": exchange, "tradingsymbol": sym, "last_price": None,
                         "transaction_type": "SELL", "product": "CNC", "trigger_type": "two-leg",
                         "upper_trigger_value": target, "upper_quantity": qty, "upper_limit_price": target,
@@ -780,14 +943,17 @@ def entry_order(s):
     if s["order_type"] == "LIMIT":
         o["price"] = s["entry"]
     o.update({"validity": "DAY", "tag": ORDER_TAG})
-    setup = SETUP_WORDS.get(s["setup"], s["setup"] or "day trade")
+    setup = SETUP_WORDS.get(s["setup"], s["setup"] or ("swing trade" if s.get("horizon") == "swing" else "day trade"))
     bound = {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_inr"] or 0),
              "position cap": "position cap", "max order": "max order",
-             "cash": "cash after the buffer"}[s["bound_by"]]
+             "cash": "cash after the buffer", "day left": "daily loss limit left",
+             "evidence": "evidence-cut max loss", "gap": "gap-loss limit", "event in hold": "event-in-hold cut",
+             "book left": "open-risk (heat) limit left", "sector left": "sector risk left"}.get(s["bound_by"], s["bound_by"])
     why = ("%s on %s: %d shares, bound by your %s (%d x %s + %s charges = %s at the stop)"
            % (setup, s["symbol"], s["qty"], bound, s["qty"], _p(s["risk_per_share"]),
               money(s["charges"]["total"]), money(s["max_loss"])))
-    o["exit_plan"] = exit_plan(s["symbol"], s["exchange"], s["product"], int(s["qty"]), s["stop"], s["target"])
+    o["exit_plan"] = exit_plan(s["symbol"], s["exchange"], s["product"], int(s["qty"]), s["stop"], s["target"],
+                               limit_pct=gtt_limit_pct(s) if s["product"] == "CNC" else None)
     o["why"] = why
     o["plan"] = {"symbol": s["symbol"], "exchange": s["exchange"], "currency": "INR", "tick": s["tick"],
                  "entry": s["entry"], "stop": s["stop"], "target": s["target"],
@@ -795,6 +961,11 @@ def entry_order(s):
                  "max_loss": s["max_loss"], "setup": s["setup"], "date": s["date"],
                  "entry_time": s["entry_time"], "flat_by": s["flat_by"], "cas": s["cas"],
                  "square_off": s["session"]["square_off"], "session_close": s["session"]["close"]}
+    if s.get("horizon") == "swing":
+        o["plan"].update({"horizon": "swing", "product": "CNC", "max_hold_until": s.get("max_hold_until"),
+                          "valid_until": s.get("valid_until"), "stop_basis": s.get("stop_basis"),
+                          "manage": s.get("manage"), "events_in_hold": s.get("events_in_hold"),
+                          "gap_loss_inr": (s.get("gap_loss") or {}).get("inr")})
     return o
 
 
@@ -828,15 +999,28 @@ def plan_report(s, order, notes=()):
     ch = s["charges"]
     lines.append("Size: %d shares of %s = %s at %s." % (s["qty"], s["symbol"], money(s["cost"]), _p(s["entry"])))
     lines.append("Charges for the round trip at the stop: %s (brokerage %s, STT %s, exchange %s, SEBI %s, "
-                 "stamp %s, GST %s; Zerodha's list as of 2026-10, check yours)."
+                 "stamp %s, GST %s%s; Zerodha's list as of 2026-10, check yours)."
                  % (money(ch["total"]), money(ch["brokerage"]), money(ch["stt"]), money(ch["exchange"]),
-                    money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"])))
+                    money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"]),
+                    (", DP %s" % money(ch["dp"])) if ch.get("dp") else ""))
     slip_inr = round(s["max_loss"] - s["price_loss"] - ch["total"], 2)
     lines.append("Max loss at the stop: %d x %s = %s + %s charges%s = %s."
                  % (s["qty"], _p(s["risk_per_share"]), money(s["price_loss"]), money(ch["total"]),
                     (" + %s slippage (%s bps)" % (money(slip_inr), _num(s["slippage_bps"]))) if slip_inr > 0.005
                     else "", money(s["max_loss"])))
     lines.append("A stop is an order, not a promise: in a fast market it can fill below %s." % _p(s["stop"]))
+    if s.get("horizon") == "swing":
+        lines.append("Swing hold: CNC (delivery) up to %s; the entry is valid until %s."
+                     % (s.get("max_hold_until") or "?", s.get("valid_until") or s.get("date")))
+        g = s.get("gap_loss")
+        if g:
+            lines.append("Gap stress: if it opens through the stop by its 1-in-20 gap (%.2fR), %d shares lose about %s, "
+                         "not %s." % (g["gap_r"], s["qty"], money(g["inr"]), money(s["max_loss"])))
+        if s.get("book") is not None:
+            b = s["book"]
+            lines.append("Open book before this: %d position%s, %s at risk at their stops%s."
+                         % (len(b.get("rows", [])), "" if len(b.get("rows", [])) == 1 else "s", money(b.get("heat", 0)),
+                            (", %s with no stop on record" % ", ".join(b["no_stop"])) if b.get("no_stop") else ""))
     lines.append("")
     lines.append("Proposed entry (Kite place_order arguments, nothing has been placed):")
     how = "LIMIT %s" % _p(order["price"]) if order["order_type"] == "LIMIT" else "MARKET"
@@ -1197,7 +1381,21 @@ def run_plan(a, cfg):
         ev = evidence_r(read_json(a.evidence, "time machine run"), plan)
         if ev[0] is not None:
             notes.append("Evidence: %s." % ev[1])
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, price_source, fo, a.cas, kinst, day, ev)
+    global DP_CHARGE
+    if (cfg or {}).get("dp_charge_inr") is not None:
+        DP_CHARGE = float(cfg["dp_charge_inr"])
+    book = None
+    if str((plan or {}).get("horizon") or "").lower() == "swing":
+        pf = read_json(a.portfolio, "portfolio") if a.portfolio and os.path.exists(a.portfolio) else {}
+        px = {}
+        if ppath and os.path.exists(ppath):
+            pd = read_json(ppath, "prices")
+            px = {str(k).upper(): v for k, v in ((pd or {}).get("prices") or {}).items()}
+        book = open_book(pf, px, load_sectors(a.sectors), sym)
+        if book["no_stop"]:
+            notes.append("Held with no stop on record: %s (india-risk blocks a new entry until each has a live stop)."
+                         % ", ".join(book["no_stop"]))
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, price_source, fo, a.cas, kinst, day, ev, book)
     order = entry_order(s)
     if order and a.write:
         src = "trader-in/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
@@ -1245,6 +1443,8 @@ def main(argv=None):
                          "you will pay (the plan's max_entry, else entry + max_chase_r x risk)")
     ap.add_argument("--state", default="trader-in/state/broker.json",
                     help="india-broker's log: what today has used of the daily loss limit")
+    ap.add_argument("--sectors", default="trader-in/sectors.json",
+                    help="symbol -> industry (india-scanner writes it), for the swing sector-risk limit")
     ap.add_argument("--evidence", default="trader-in/timemachine.json",
                     help="the time-machine run for this plan: a negative one cuts the max loss")
     ap.add_argument("--prices", help="prices JSON (default trader-in/prices.json if it exists)")

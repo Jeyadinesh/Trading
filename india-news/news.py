@@ -134,9 +134,23 @@ ANN_TAGS = [
     ("meeting/call", r"analysts?/institutional|con\.? call|earnings call|investor meet|investor presentation"),
     ("risk", r"\bdefault\b|insolvency|\bIBC\b|\bfraud\b|forensic|\braid\b|search and seizure|"
              r"winding up|delay in (?:payment|servicing)|suspension"),
+    # swing catalysts: the filings that start a multi-day move
+    ("order win", r"order (?:win|inflow|received|bagged|worth)|letter of (?:award|intent)|\bLoA\b|"
+                  r"award(?:ed)? (?:of )?(?:a |the )?(?:contract|order)|bags? (?:an? )?(?:order|contract)|"
+                  r"receipt of (?:an? )?order|secures? (?:an? )?(?:order|contract)"),
+    ("business update", r"business update|operational update|quarterly update|provisional (?:figures|numbers|update)|"
+                        r"monthly sales|sales (?:volume|numbers|update)|production (?:and|&) sales"),
+    ("usfda", r"\bUS ?FDA\b|\bEIR\b|establishment inspection|form 483|warning letter|import alert|\bANDA\b"),
+    ("capex", r"commissioning|commercial production|commenced (?:commercial )?operations|capacity expansion|"
+              r"\bcapex\b|greenfield|brownfield|new (?:plant|facility|unit)"),
+    ("price hike", r"price (?:hike|increase|revision)|increas(?:e|es|ed|ing) (?:its |the )?(?:product )?prices"),
+    ("approval", r"(?:regulatory|drug|product|marketing) approval|approval (?:from|of|by) (?:the )?(?:US ?FDA|DCGI|"
+                 r"CDSCO|EMA|MHRA|regulator)|licen[cs]e (?:granted|received)|\bDCGI\b|\bCDSCO\b|"
+                 r"environmental clearance"),
 ]
 # A filing with one of these tags is marked "!": it is the kind that gaps a stock.
-IMPORTANT_TAGS = {"results", "dividend/bonus/split", "buyback", "deal", "rating", "regulatory", "risk"}
+IMPORTANT_TAGS = {"results", "dividend/bonus/split", "buyback", "deal", "rating", "regulatory", "risk",
+                  "order win", "usfda"}
 ROUTINE = re.compile(r"loss of share certificate|duplicate share|copy of newspaper|newspaper publication|"
                      r"trading window|certificate under sebi|declaration of nav|"
                      r"compliance certificate|reg\.? ?74", re.I)
@@ -156,6 +170,9 @@ KEYWORDS = [
     ("block/bulk deal", r"\bblock deal\b|\bbulk deal\b|\bOFS\b|\boffer for sale\b|\bstake sale\b|\bpromoters? (?:sell|buy)"),
     ("capital", r"\bIPO\b|\bQIP\b|\brights issue\b|\bfund ?rais|\bNCD\b|\bpreferential\b"),
     ("risk", r"\bdefault\b|\binsolvency\b|\bfraud\b|\braid\b|\bpledge\b|\bleak(?:ed|s)?\b|\bdowngrade\b"),
+    ("order win", r"\bbags?\b.{0,40}\border\b|\border (?:win|worth|inflow)\b|\bwins?\b.{0,40}\b(?:order|contract)\b"),
+    ("usfda", r"\bUS ?FDA\b|\bwarning letter\b|\bimport alert\b|\bobservations\b"),
+    ("price hike", r"\bprice hike\b|\braises? prices\b|\bhikes? prices\b"),
     ("circuit", r"\bupper circuit\b|\blower circuit\b|\bcircuit\b|\btrading halt\b|\bsuspen"),
     ("macro", r"\bRBI\b|\brepo rate\b|\bMPC\b|\binflation\b|\bCPI\b|\bGDP\b|\bFIIs?\b|\bFPIs?\b|\bDIIs?\b|"
               r"\brupee\b|\bcrude\b|\bSensex\b|\bNifty\b|\btariffs?\b|\bbudget\b"),
@@ -572,11 +589,12 @@ def parse_corp_actions(data, symbol):
 
 
 def sessions_until(today, day):
-    """Weekdays after today up to and including day (0 = today). Exchange holidays not counted."""
+    """Trading sessions after today up to and including day (0 = today): weekdays, less the NSE holidays in
+    trader-in/holidays.json when it is there."""
     n, d = 0, today
     while d < day:
         d += _dt.timedelta(days=1)
-        if d.weekday() < 5:
+        if d.weekday() < 5 and d not in HOLIDAYS:
             n += 1
     return n
 
@@ -828,6 +846,9 @@ def grade(it, text=None):
         return "MEDIUM", "credit rating action: direction not in the text, open the PDF"
     if "results" in tags:
         return "HIGH", "results are out: read the numbers (/india-analyst %s)" % sym
+    cg = catalyst_grade(tags, body, sym) if tags & CATALYST_TAGS else None
+    if cg:
+        return cg
     if "buyback" in tags:
         price = _money(body, r"(?:price|at)")
         return "HIGH", "buyback" + (" at %s" % price if price else "")
@@ -953,6 +974,15 @@ def collect_market(fetcher, now, errors):
         except NewsError as exc:
             if not (fetcher.offline and "no file" in str(exc)):
                 errors.append("market %s: %s" % (label, exc))
+    for label, ysym, name in SECTOR_MARKET:
+        try:
+            q = parse_chart(fetcher.get(CHART % ("query1", urllib.parse.quote(ysym)), name), label)
+            q["label"], q["sector"] = label, True
+            q["stale"] = bool(q.get("time") and to_ist(q["time"]).date() < to_ist(now).date())
+            mkt.setdefault("sectors", []).append(q)
+        except NewsError:
+            pass                              # the sector line is a bonus: a missing index is not an error
+    mkt.setdefault("sectors", []).sort(key=lambda q: -q["pct"])
     try:
         mkt["flows"] = parse_fiidii(fetcher.get(FIIDII, "fiidii.json", "nse"))
     except NewsError as exc:
@@ -970,6 +1000,221 @@ def collect_market(fetcher, now, errors):
         if not (fetcher.offline and "no file" in str(exc)):
             errors.append("market headlines: %s" % exc)
     return mkt
+
+
+# ---------------------------------------------------------------- swing: catalysts, read-across, calendar
+
+CATALYST_TAGS = {"order win", "business update", "usfda", "capex", "price hike", "approval"}
+SECTOR_MARKET = [("NIFTY IT", "^CNXIT", "mkt-CNXIT.json"), ("NIFTY PHARMA", "^CNXPHARMA", "mkt-CNXPHARMA.json"),
+                 ("NIFTY AUTO", "^CNXAUTO", "mkt-CNXAUTO.json"), ("NIFTY METAL", "^CNXMETAL", "mkt-CNXMETAL.json"),
+                 ("NIFTY FMCG", "^CNXFMCG", "mkt-CNXFMCG.json"), ("NIFTY ENERGY", "^CNXENERGY", "mkt-CNXENERGY.json"),
+                 ("NIFTY REALTY", "^CNXREALTY", "mkt-CNXREALTY.json"), ("NIFTY PSU BANK", "^CNXPSUBANK", "mkt-CNXPSUBANK.json")]
+# a macro headline -> the NSE industries (sectors.json) it moves
+MACRO_SECTORS = [
+    (r"\bcrude\b|\bbrent\b|\boil price", ["Oil Gas & Consumable Fuels", "Chemicals"], "crude: OMCs, paints, chemicals, airlines"),
+    (r"\brepo\b|\bRBI\b|\brate cut\b|\brate hike\b|\bMPC\b", ["Financial Services", "Realty", "Automobile and Auto Components"],
+     "rates: banks, NBFCs, realty, autos"),
+    (r"\brupee\b|\bUSD/INR\b|\bdollar\b", ["Information Technology", "Healthcare"], "the rupee: IT and pharma exporters"),
+    (r"\btariff|\bduty\b|\banti-dumping", ["Metals & Mining", "Automobile and Auto Components", "Textiles"],
+     "tariffs and duties: metals, autos, textiles"),
+    (r"\bmonsoon\b|\brainfall\b|\bkharif\b|\brabi\b", ["Fast Moving Consumer Goods", "Automobile and Auto Components", "Chemicals"],
+     "monsoon: FMCG, tractors and two-wheelers, agrochemicals"),
+    (r"\bUSFDA\b|\bFDA\b", ["Healthcare"], "USFDA: pharma peers"),
+]
+METRICS = {}           # ticker -> metrics.json row (india-analyst): trailing revenue for an order's materiality
+SECTORS = {}           # symbol -> {"industry", "index"} (india-scanner universe --index nifty500)
+HOLIDAYS = set()       # NSE trading holidays (trader-in/holidays.json) for session counts
+
+
+def load_context(metrics_path=None, sectors_path=None, holidays_path=None):
+    """The other skills' files this one reads: metrics.json, sectors.json, holidays.json."""
+    METRICS.clear()
+    SECTORS.clear()
+    HOLIDAYS.clear()
+    doc = load_json(metrics_path) if metrics_path else None
+    for r in (doc or {}).get("companies", []) if isinstance(doc, dict) else []:
+        if r.get("ticker"):
+            METRICS[str(r["ticker"]).upper()] = r
+    doc = load_json(sectors_path) if sectors_path else None
+    if isinstance(doc, dict):
+        SECTORS.update({str(k).upper(): v for k, v in (doc.get("symbols") or {}).items() if isinstance(v, dict)})
+    doc = load_json(holidays_path) if holidays_path else None
+    for row in ((doc or {}).get("CM") or []) if isinstance(doc, dict) else []:
+        d = _day(row.get("tradingDate"))
+        if d:
+            HOLIDAYS.add(d)
+
+
+def crore_of(text):
+    """'Rs 1,250 crore' / 'Rs 45 lakh' / 'INR 2.3 billion' -> rupees crore, or None."""
+    m = re.search(MONEY, text or "", re.I)
+    if not m:
+        return None
+    v = float(m.group(1).replace(",", ""))
+    unit = (m.group(2) or "").lower()
+    if unit.startswith("cr"):
+        return v
+    if unit.startswith("la"):
+        return v / 100.0
+    if unit.startswith("million"):
+        return v / 10.0
+    if unit.startswith("billion"):
+        return v * 100.0
+    return v / 1e7
+
+
+def catalyst_grade(tags, body, sym):
+    """The swing catalysts: an order's size against the company's trailing revenue (india-analyst metrics.json),
+    a USFDA outcome by its direction, a business update, capex, a price hike, an approval. -> (grade, why) or None."""
+    low = body.lower()
+    if "usfda" in tags:
+        if re.search(r"warning letter|import alert|\bOAI\b|official action indicated|form 483 with \d+ observ|"
+                     r"\d+ observations|complete response letter|\bCRL\b", body, re.I) and \
+                not re.search(r"zero observations|\bnil observations|no observations|\bNAI\b|\bVAI\b", body, re.I):
+            return "HIGH", "USFDA: NEGATIVE (warning letter, import alert, OAI or observations)"
+        if re.search(r"zero observations|nil observations|no observations|\bNAI\b|\bVAI\b|\bEIR\b|"
+                     r"establishment inspection report|final approval|tentative approval", body, re.I):
+            return "MEDIUM", "USFDA: POSITIVE (clean inspection, EIR or approval)"
+        return "MEDIUM", "USFDA update: direction not in the text, open the PDF"
+    if "order win" in tags:
+        cr = crore_of(body)
+        rev = (METRICS.get(sym) or {}).get("revenue_ttm_cr")
+        if cr and rev:
+            pct = 100.0 * cr / rev
+            g = "HIGH" if pct >= 5 else ("MEDIUM" if pct >= 1 else "LOW")
+            return g, "order win Rs %s cr = %.1f %% of trailing revenue (Rs %s cr)" % (_fmt_cr(cr), pct, _fmt_cr(rev))
+        if cr:
+            return "MEDIUM", ("order win Rs %s cr: no trailing revenue to size it (/india-analyst %s --metrics "
+                              "trader-in/metrics.json)" % (_fmt_cr(cr), sym))
+        return "MEDIUM", "order win: value not in the text"
+    if "price hike" in tags:
+        pct = re.search(r"(\d+(?:\.\d+)?)\s*%", body)
+        return "MEDIUM", "price hike" + (" of %s %%" % pct.group(1) if pct else "")
+    if "business update" in tags:
+        g = re.search(r"(?:grew|growth|up|increase[d]?)\s+(?:of\s+)?(\d+(?:\.\d+)?)\s*%", low)
+        return "MEDIUM", "business update" + (": growth %s %%" % g.group(1) if g else ": read the numbers")
+    if "capex" in tags:
+        return "MEDIUM", "capacity / commissioning: " + (_money(body) or "value not in the text")
+    if "approval" in tags:
+        return "MEDIUM", "a regulatory approval or licence"
+    return None
+
+
+def _fmt_cr(x):
+    return ("%.0f" % x) if x >= 100 else ("%.1f" % x)
+
+
+def read_across(it):
+    """'Also touches': same-industry peers (sectors.json) for a company item, the sectors a macro headline moves."""
+    out = []
+    sym = it.get("ticker")
+    tags = set(it.get("tags") or [])
+    ind = (SECTORS.get(sym) or {}).get("industry")
+    if ind and tags & (CATALYST_TAGS | {"results", "regulatory", "rating", "risk"}) and it.get("grade") in ("HIGH", "MEDIUM"):
+        peers = sorted(s for s, v in SECTORS.items() if v.get("industry") == ind and s != sym)
+        if peers:
+            out.append("%s peers: %s%s" % (ind, ", ".join(peers[:6]), " +%d" % (len(peers) - 6) if len(peers) > 6 else ""))
+    if "macro" in tags or it.get("ticker") == "MARKET":
+        hay = "%s %s" % (it.get("title", ""), it.get("summary") or "")
+        for rx, inds, words in MACRO_SECTORS:
+            if re.search(rx, hay, re.I):
+                n = sum(1 for v in SECTORS.values() if v.get("industry") in inds)
+                out.append(words + ((" (%d names in sectors.json)" % n) if n else ""))
+    return out
+
+
+def last_weekday(year, month, weekday):
+    d = _dt.date(year + (month == 12), month % 12 + 1, 1) - _dt.timedelta(days=1)
+    while d.weekday() != weekday:
+        d -= _dt.timedelta(days=1)
+    return d
+
+
+def market_calendar(today, ahead=AHEAD_DAYS, extra=None):
+    """Market-wide dates (symbol "*") for a swing held over them: the NSE monthly F&O expiry (the last Tuesday,
+    a day earlier when it is a holiday), the India CPI print (the 12th, 16:00 IST), the Union Budget (1 Feb),
+    plus any rows from a calendar file (RBI MPC, US FOMC: their published schedules, kept by you)."""
+    rows = []
+    end = today + _dt.timedelta(days=ahead)
+    y, m = today.year, today.month
+    while _dt.date(y, m, 1) <= end:
+        exp = last_weekday(y, m, 1)
+        while exp.weekday() >= 5 or exp in HOLIDAYS:
+            exp -= _dt.timedelta(days=1)
+        rows.append({"symbol": "*", "date": exp.isoformat(), "type": "fo_expiry",
+                     "note": "NSE monthly F&O expiry (last Tuesday)", "source": "rule"})
+        rows.append({"symbol": "*", "date": _dt.date(y, m, 12).isoformat(), "type": "cpi",
+                     "note": "India CPI inflation, 16:00 IST (MoSPI, the 12th)", "source": "rule"})
+        if m == 2:
+            rows.append({"symbol": "*", "date": _dt.date(y, 2, 1).isoformat(), "type": "budget",
+                         "note": "Union Budget (1 February)", "source": "rule"})
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    for e in extra or []:
+        if isinstance(e, dict) and e.get("date") and e.get("type"):
+            rows.append({"symbol": "*", "date": str(e["date"]), "type": str(e["type"]),
+                         "note": e.get("note") or "", "source": e.get("source") or "your calendar file"})
+    return sorted([r for r in rows if today.isoformat() <= r["date"] <= end.isoformat()],
+                  key=lambda r: (r["date"], r["type"]))
+
+
+def merge_market_events(path, rows):
+    """Add the market-wide rows to trader-in/events.json (other skills' rows kept, one row per date + type)."""
+    doc = load_json(path) or {}
+    evs = doc.get("events", []) if isinstance(doc, dict) else (doc or [])
+    have = {(str(e.get("symbol")), str(e.get("date")), str(e.get("type"))) for e in evs if isinstance(e, dict)}
+    n = 0
+    for r in rows:
+        k = (r["symbol"], r["date"], r["type"])
+        if k not in have:
+            evs.append(r)
+            have.add(k)
+            n += 1
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(dict(doc if isinstance(doc, dict) else {}, events=evs), fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    return n
+
+
+def remember_catalysts(shown, moves, state, now):
+    """HIGH / MEDIUM company items with the price at the time: india-scanner's catalyst overlay reads
+    state["catalysts"], --followup shows how each has moved since."""
+    px = {m["ticker"]: m.get("price") for m in moves or []}
+    cat = state.setdefault("catalysts", [])
+    have = {(c.get("symbol"), c.get("id")) for c in cat}
+    for it in shown:
+        if it.get("kind") == "headline" or it.get("grade") not in ("HIGH", "MEDIUM"):
+            continue
+        sym = it.get("ticker")
+        if (sym, it.get("id")) in have:
+            continue
+        tags = [t for t in it.get("tags") or [] if t in CATALYST_TAGS | IMPORTANT_TAGS]
+        cat.append({"symbol": sym, "id": it.get("id"), "date": to_ist(it["time"] or now).date().isoformat(),
+                    "tag": (tags or ["filing"])[0], "grade": it["grade"], "why": it.get("why"),
+                    "title": it["title"][:140], "price": px.get(sym)})
+    cutoff = (to_ist(now).date() - _dt.timedelta(days=KEEP_DAYS)).isoformat()
+    state["catalysts"] = [c for c in cat if c.get("date", "") >= cutoff]
+
+
+def followup_lines(state, moves, today):
+    """How each remembered HIGH / MEDIUM item has moved since it came out."""
+    px = {m["ticker"]: m for m in moves or []}
+    out = []
+    for c in sorted(state.get("catalysts", []), key=lambda c: c.get("date", ""), reverse=True):
+        m = px.get(c.get("symbol"))
+        then, now_px = c.get("price"), (m or {}).get("price")
+        try:
+            d = _dt.date.fromisoformat(c["date"])
+        except (KeyError, ValueError):
+            continue
+        move = ("%+.1f %% since (%s -> %s)" % (100 * (now_px / then - 1), inr(then), inr(now_px))
+                if then and now_px else "price then not recorded" if not then else "no price now")
+        out.append("  %s %-10s %-6s %-14s %d session%s ago, %s: %s" % (
+            c["date"], c["symbol"], c["grade"], c.get("tag", ""), sessions_until(d, today),
+            "" if sessions_until(d, today) == 1 else "s", move, c.get("title", "")[:70]))
+    return out
 
 
 # ---------------------------------------------------------------- the check
@@ -1311,6 +1556,9 @@ def render_market(mkt):
         lvl = ("%.2f" % q["price"]) if q["label"] in ("USD/INR", "INDIA VIX") else inr(q["price"])
         out.append("  %-11s %s %+.2f%%%s" % (q["label"], lvl, q["pct"],
                                              "  (last session)" if q.get("stale") else ""))
+    if mkt.get("sectors"):
+        out.append("  Sectors:    " + ", ".join("%s %+.2f%%" % (q["label"].replace("NIFTY ", ""), q["pct"])
+                                                for q in mkt["sectors"]))
     for cat, day, net in mkt.get("flows", []):
         out.append("  %-11s net %s Rs %s cr (%s, cash market, provisional)"
                    % (cat[:11], "bought" if net >= 0 else "sold", inr(abs(net)), day))
@@ -1320,6 +1568,8 @@ def render_market(mkt):
             when = to_ist(h["time"]).strftime("%d %b %H:%M") if h["time"] else "?"
             more = (" (+%d more)" % len(h["also"])) if h.get("also") else ""
             out.append("    %s  %s - %s%s" % (when, h["title"], h.get("publisher") or "", more))
+            for x in read_across(h):
+                out.append("      also touches: %s" % x)
             out.append("      %s" % h["link"])
     return out
 
@@ -1375,6 +1625,8 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT, move_x=MOVE_X, sta
                          + (" +%d" % (len(set(it["also"])) - 6) if len(set(it["also"])) > 6 else ""))
         extra.append(it["link"])
         out.append("      " + "  ".join(extra))
+        for x in it.get("read_across") or []:
+            out.append("      also touches: " + x)
     for t in quiet or []:
         out.append("MOVING, NO NEWS FOUND: %s moved with no filing, deal or headline in the last 24 hours "
                    "here. Check the sector, a block deal after the close, or a filing not yet out." % t)
@@ -1456,6 +1708,18 @@ def main(argv=None):
     ap.add_argument("--now", help="ISO time, for reproducible runs")
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--metrics", default="trader-in/metrics.json",
+                    help="india-analyst's metrics.json: an order win against trailing revenue")
+    ap.add_argument("--sectors", default="trader-in/sectors.json",
+                    help="india-scanner's sectors.json: the peers an item also touches")
+    ap.add_argument("--holidays", default="trader-in/holidays.json", help="NSE holidays, for session counts")
+    ap.add_argument("--market-calendar", action="store_true",
+                    help="swing: list the market-wide dates ahead (F&O expiry, CPI, Budget, your RBI / FOMC file) "
+                         "and add them to --events-out as symbol \"*\" rows")
+    ap.add_argument("--calendar", metavar="FILE", help="your RBI MPC / FOMC dates: {\"events\": [{date, type, note}]}")
+    ap.add_argument("--events-out", default="trader-in/events.json")
+    ap.add_argument("--followup", action="store_true",
+                    help="how each HIGH / MEDIUM catalyst of the last 30 days has moved since it came out")
     args = ap.parse_args(argv)
 
     known = watch_from_files(args.portfolio, args.watchlist, args.plan)
@@ -1475,6 +1739,27 @@ def main(argv=None):
     now = parse_time(args.now) if args.now else _dt.datetime.now(_dt.timezone.utc)
     today = to_ist(now).date()
     state = load_json(args.state) or {}
+    load_context(args.metrics, args.sectors, args.holidays)
+    if args.market_calendar:
+        extra = load_json(args.calendar) if args.calendar else None
+        extra = (extra.get("events", []) if isinstance(extra, dict) else extra) or []
+        rows = market_calendar(today, args.ahead, extra)
+        n = merge_market_events(args.events_out, rows) if not args.dry_run else 0
+        if args.json:
+            print(json.dumps({"market_calendar": rows, "added": n, "events": args.events_out}, indent=2))
+            return 0
+        print("MARKET CALENDAR (next %d days; symbol \"*\" rows for every swing held over them)" % args.ahead)
+        for r in rows:
+            k = sessions_until(today, _dt.date.fromisoformat(r["date"]))
+            print("  %s  %-10s %s (%d session%s away)%s" % (r["date"], r["type"], r["note"], k, "" if k == 1 else "s",
+                                                           "" if r["source"] == "rule" else "  [%s]" % r["source"]))
+        if not args.calendar:
+            print("  RBI MPC and US FOMC dates are not built in: put their published schedules in a file "
+                  "({\"events\": [{\"date\", \"type\": \"rbi_mpc\" or \"fomc\", \"note\"}]}) and pass --calendar FILE.")
+        if not args.dry_run:
+            print("Added %d new row%s to %s (india-risk, india-exit and india-alerts read them)."
+                  % (n, "" if n == 1 else "s", args.events_out))
+        return 0
     errors = []
     fetcher = Fetcher(offline=args.offline)
     market = collect_market(fetcher, now, errors) if args.briefing else None
@@ -1497,6 +1782,9 @@ def main(argv=None):
     for it in shown:
         if it["kind"] != "headline" and not it.get("grade"):
             it["grade"], it["why"] = grade(it)
+        ra = read_across(it)
+        if ra:
+            it["read_across"] = ra
     shown = cluster(shown)
     shown.sort(key=lambda i: (i["time"] or now), reverse=True)
     hidden = sum(1 for i in items if i.get("relevance") == "other" and not args.loose
@@ -1524,6 +1812,11 @@ def main(argv=None):
     else:
         sys.stdout.write(render(shown, errors, now, moves, args.move_pct, args.move_x, status,
                                 events, warnings, market, quiet, hidden))
+    remember_catalysts(shown, moves, state, now)
+    if args.followup and not args.json:
+        fl = followup_lines(state, moves, today)
+        sys.stdout.write(("FOLLOW-UP: the catalysts of the last %d days, and the move since\n" % KEEP_DAYS
+                          + "\n".join(fl) + "\n") if fl else "FOLLOW-UP: no HIGH / MEDIUM catalysts remembered yet.\n")
     if not args.dry_run:
         remember(items, state, now)
         folder = os.path.dirname(args.state)

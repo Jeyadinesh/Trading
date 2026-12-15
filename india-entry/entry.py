@@ -1058,6 +1058,223 @@ def write_json(path, doc):
         fh.write("\n")
 
 
+# ---------------------------------------------------------------- swing: daily confirmation
+
+NEAR_CLOSE = datetime.time(15, 0)     # --near-close: from here the day's bar so far may confirm (buy in the last 30 min)
+SWING_STATE = "trader-in/state/entry-swing.json"
+
+
+def load_daily_chart(sym, exch="NSE", path=None):
+    """Daily bars (2 years) for one symbol: a saved Yahoo chart (range=2y&interval=1d), a bundle
+    {yahoo_symbol: chart} (.json or .json.gz), or Yahoo. -> [{"d", "o", "h", "l", "c", "v", "t"}]."""
+    y = yahoo_symbol(sym, exch)
+    if path:
+        try:
+            doc = json.loads(read_text(path))
+        except (OSError, ValueError) as e:
+            raise EntryError("could not read %s: %s" % (path, e))
+        if isinstance(doc, dict) and "chart" not in doc:
+            if y not in doc:
+                raise EntryError("%s is not in the daily bundle %s" % (y, path))
+            doc = doc[y]
+        text = json.dumps(doc)
+    else:
+        text = yahoo_get(chart_path(sym, "2y", "1d", exch))
+    ch = parse_chart(text, sym, exch)
+    out = []
+    for b in ch["bars"]:
+        d = to_ist(utc_of(b["t"])).date().isoformat()
+        if out and out[-1]["d"] == d:
+            out[-1] = dict(b, d=d)
+        else:
+            out.append(dict(b, d=d))
+    return out
+
+
+def add_trading_sessions(d, n):
+    """The trading day n sessions after d (n = 0: d itself if it trades, else the next one)."""
+    cur = d
+    while not trading_day(cur)[0]:
+        cur += datetime.timedelta(days=1)
+    left = n
+    while left > 0:
+        cur += datetime.timedelta(days=1)
+        if trading_day(cur)[0]:
+            left -= 1
+    return cur
+
+
+def daily_atr14(bars):
+    if len(bars) < 15:
+        return None
+    trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars, bars[1:])]
+    return round(sum(trs[-14:]) / 14.0, 2)
+
+
+def sma(values, n):
+    return sum(values[-n:]) / float(n) if len(values) >= n else None
+
+
+def evaluate_daily(bars, now_utc, setup="breakout", level=None, to=None, near_close=False, gap_guard=None,
+                   valid_for=2, first_seen=None, stop_level=None, max_chase_pct=0.5):
+    """A swing entry on DAILY bars. breakout: the first daily CLOSE above the level (with near_close, the day's
+    price from 15:00 IST counts: buy in the last 30 minutes, fill_at "close"); else the next session's open
+    (fill_at "next_open"), skipped if that open gaps more than gap_guard x daily ATR over the level.
+    pullback: a planned LIMIT buy at the level or the N-day average (to "ma20"), in an uptrend only (the
+    20-day average rising, the close over the 50-day); triggered when a day's low reaches it.
+    The setup is valid for valid_for sessions from first_seen; after that it is EXPIRED."""
+    local = to_ist(now_utc)
+    today = local.date()
+    live = [b for b in bars if b["d"] <= today.isoformat()]
+    in_session = trading_day(today)[0] and live and live[-1]["d"] == today.isoformat()
+    done = live[:-1] if in_session and local.time() < CLOSE else live
+    cur = live[-1] if in_session else None
+    if len(done) < 60:
+        raise EntryError("need 60 completed daily bars; have %d" % len(done))
+    closes = [b["c"] for b in done]
+    atr = daily_atr14(done)
+    fs = datetime.date.fromisoformat(first_seen) if first_seen else today
+    valid_until = add_trading_sessions(fs, max(1, int(valid_for)) - 1)
+    res = {"setup": setup, "interval": "1d", "date": today.isoformat(), "horizon": "swing", "daily_atr": atr,
+           "valid_until": valid_until.isoformat(), "first_seen": fs.isoformat(), "stop_level": stop_level,
+           "last_close": closes[-1], "last_close_date": done[-1]["d"], "now_ist": local.strftime("%Y-%m-%d %H:%M")}
+    if today > valid_until:
+        res.update(status="expired", reason="the setup was valid to %s (%d session%s from %s)" % (
+            valid_until, int(valid_for), "" if int(valid_for) == 1 else "s", fs))
+        return res
+    if setup == "breakout":
+        if level is None:
+            raise EntryError("--setup breakout needs --level (e.g. the scanner's 52-week high)")
+        res["level"] = float(level)
+        prev = done[-1]
+        if prev["c"] > level and done[-2]["c"] <= level:
+            # confirmed on the last completed close: buy at the next open, unless it gapped too far
+            res.update(confirm_close=prev["c"], confirm_date=prev["d"], fill_at="next_open")
+            chase = floor_tick(prev["c"] + (float(gap_guard) * atr if gap_guard is not None and atr
+                                            else prev["c"] * max_chase_pct / 100.0))
+            if cur is not None:
+                o = cur["o"]
+                res["open_today"] = o
+                if gap_guard is not None and atr and o > prev["c"] + float(gap_guard) * atr:
+                    res.update(status="gapped", reason=(
+                        "it opened at %s, %.2f daily ATRs over the confirming close %s (gap guard %s ATR): the edge "
+                        "is spent chasing it. Skip, or wait for a pullback (--setup pullback)" % (
+                            inr(o), (o - prev["c"]) / atr, inr(prev["c"]), gap_guard)))
+                    return res
+                res.update(status="triggered", price=r2(cur["c"] if local.time() >= OPEN else o), max_entry=chase)
+            else:
+                res.update(status="triggered", price=r2(prev["c"]), max_entry=chase,
+                           reason="buy at the next open (%s)" % (next_open(today) or "the next session"))
+            res["quality"] = "STRONG" if (prev["c"] - level) / level * 100 >= WEAK_PCT and prev["v"] > 0 and \
+                sma([b["v"] for b in done[:-1]], 20) and prev["v"] >= 1.5 * sma([b["v"] for b in done[:-1]], 20) \
+                else ("WEAK" if (prev["c"] - level) / level * 100 < WEAK_PCT else "OK")
+            return res
+        if near_close and cur is not None and local.time() >= NEAR_CLOSE:
+            if cur["c"] > level:
+                res.update(status="triggered", price=r2(cur["c"]), fill_at="close", confirm_close=cur["c"],
+                           confirm_date=cur["d"], max_entry=floor_tick(cur["c"] * (1 + max_chase_pct / 100.0)),
+                           quality="PROVISIONAL", reason="above the level at %s IST: buy before 15:30 (the close "
+                           "is not final until then)" % local.strftime("%H:%M"))
+                return res
+        if prev["c"] > level:
+            since = prev["d"]
+            for b in reversed(done):
+                if b["c"] <= level:
+                    break
+                since = b["d"]
+            res.update(status="stale", reason="it has closed above %s every session since %s: not a fresh breakout. "
+                       "Use the scanner's new level, or --setup pullback" % (inr(level), since))
+            return res
+        res.update(status="waiting", reason="no daily close above %s yet (last close %s on %s)" % (
+            inr(level), inr(prev["c"]), prev["d"]))
+        return res
+    if setup == "pullback":
+        ma20, ma20_5, ma50 = sma(closes, 20), sma(closes[:-5], 20), sma(closes, 50)
+        if to and str(to).lower().startswith("ma"):
+            n = int(str(to)[2:])
+            lim = sma(closes, n)
+            how = "the %d-day average" % n
+        elif level is not None or to:
+            lim = float(level if level is not None else to)
+            how = "your level"
+        else:
+            raise EntryError("--setup pullback needs --to ma20 (or ma50) or --level PRICE")
+        lim = floor_tick(lim)
+        res.update(level=lim, limit=lim, fill_at="limit", ma20=r2(ma20), ma50=r2(ma50))
+        if not (ma20 and ma20_5 and ma50 and ma20 > ma20_5 and closes[-1] > ma50):
+            res.update(status="no-trend", reason="no uptrend: the 20-day average %s is not rising (%s 5 sessions "
+                       "ago) or the close %s is under the 50-day %s. A pullback buy needs a trend to pull back in" % (
+                           inr(ma20), inr(ma20_5), inr(closes[-1]), inr(ma50)))
+            return res
+        if stop_level is None:
+            res["stop_level"] = floor_tick(min(b["l"] for b in done[-5:]) - 0.25 * (atr or 0))
+        bar = cur if cur is not None else None
+        if bar is not None and bar["l"] <= lim:
+            res.update(status="triggered", price=lim, reason="the low %s reached your limit %s (%s)" % (
+                inr(bar["l"]), inr(lim), how))
+        else:
+            res.update(status="waiting", reason="place a LIMIT buy at %s (%s), good for the day; re-run each "
+                       "morning until %s" % (inr(lim), how, valid_until))
+        return res
+    raise EntryError("daily --setup is breakout or pullback")
+
+
+def daily_entry_doc(sym, exch, res, now_utc):
+    return {"created_by": "india-entry", "symbol": sym, "exchange": exch, "yahoo_symbol": yahoo_symbol(sym, exch),
+            "currency": "INR", "setup": res["setup"], "side": "buy", "horizon": "swing", "interval": "1d",
+            "date": res["date"], "status": res["status"], "price": res.get("price"), "level": res.get("level"),
+            "fill_at": res.get("fill_at"), "valid_until": res["valid_until"], "stop_level": res.get("stop_level"),
+            "max_entry": res.get("max_entry"), "quality": res.get("quality"), "daily_atr": res.get("daily_atr"),
+            "prev_close": res.get("last_close"), "confirm_date": res.get("confirm_date"),
+            "source": "yahoo daily", "checked_at": iso(now_utc), "reason": res.get("reason")}
+
+
+def cmd_daily(a):
+    sym, exch = parse_symbol(a.symbol)
+    if not a.offline:
+        load_holidays(a.holidays, fetch=not a.no_fetch)
+    now = parse_now(a.now) if a.now else utc_now()
+    bars = load_daily_chart(sym, exch, a.daily)
+    st = {}
+    if a.state and os.path.exists(a.state):
+        try:
+            with open(a.state, encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+    key = "%s|%s|%s" % (sym, a.setup, a.level if a.level is not None else (a.to or ""))
+    seen = (st.get("setups") or {}).get(key, {}).get("first_seen")
+    res = evaluate_daily(bars, now, a.setup, a.level, a.to, a.near_close, a.gap_guard, a.valid_for, seen,
+                         a.stop_level)
+    if a.state and res["status"] != "expired":
+        st.setdefault("setups", {})[key] = {"first_seen": res["first_seen"], "valid_until": res["valid_until"],
+                                            "last_status": res["status"]}
+        write_json(a.state, st)
+    if a.write:
+        write_json(a.write, daily_entry_doc(sym, exch, res, now))
+    if a.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        word = {"triggered": "TRIGGERED", "waiting": "WAITING", "expired": "EXPIRED", "gapped": "SKIP (GAPPED)",
+                "no-trend": "NO TREND", "stale": "STALE"}.get(res["status"], res["status"].upper())
+        print("%s %s daily %s: %s" % (sym, exch, res["setup"], word))
+        if res.get("level") is not None:
+            print("  Level %s, last close %s (%s), daily ATR %s" % (inr(res["level"]), inr(res["last_close"]),
+                                                                    res["last_close_date"], inr(res["daily_atr"] or 0)))
+        if res.get("price") is not None:
+            print("  Entry %s (%s)%s" % (inr(res["price"]), {"next_open": "at the next open", "close":
+                  "in the last 30 minutes", "limit": "LIMIT"}.get(res.get("fill_at"), res.get("fill_at")),
+                  ("; max entry %s" % inr(res["max_entry"])) if res.get("max_entry") else ""))
+        if res.get("stop_level"):
+            print("  Stop level for india-exit: %s" % inr(res["stop_level"]))
+        print("  Valid to %s (first seen %s)" % (res["valid_until"], res["first_seen"]))
+        if res.get("reason"):
+            print("  " + res["reason"])
+        if a.write:
+            print("Wrote %s. Next: india-exit --horizon swing reads it." % a.write)
+    return 0 if res["status"] == "triggered" else 1
+
+
 # ---------------------------------------------------------------- words
 
 LABEL = {"triggered": "TRIGGERED", "waiting": "WAITING", "expired": "EXPIRED", "no-data": "NO DATA"}
@@ -1535,6 +1752,24 @@ def main(argv=None):
     p.add_argument("--every", type=float, default=30, help="seconds between polls while Yahoo is behind")
     p.add_argument("--until", help="stop at this India time (HH:MM)")
     p.add_argument("--out", default="trader-in/entry.json", help="where a trigger is written")
+    p = sub.add_parser("daily", help="swing: confirm a setup on DAILY closes (breakout or pullback)")
+    p.add_argument("symbol")
+    p.add_argument("--setup", choices=["breakout", "pullback"], default="breakout")
+    p.add_argument("--level", type=float, help="breakout: the close to beat; pullback: the limit price")
+    p.add_argument("--to", help="pullback: ma20 / ma50 (the average to buy at) or a price")
+    p.add_argument("--near-close", action="store_true",
+                   help="from 15:00 IST let today's price confirm (buy in the last 30 minutes, fill_at close)")
+    p.add_argument("--gap-guard", type=float, metavar="K", help="skip if it opens more than K daily ATRs over the level")
+    p.add_argument("--valid-for", type=int, default=3, help="sessions the setup stays valid (default 3)")
+    p.add_argument("--stop-level", type=float, help="a stop to hand india-exit (pullback: the 5-day low by default)")
+    p.add_argument("--daily", metavar="FILE", help="saved Yahoo daily chart (range=2y&interval=1d) or a bundle")
+    p.add_argument("--state", default=SWING_STATE, help="remembers when each setup was first seen")
+    p.add_argument("--now", help='pretend it is this India time, e.g. "2026-12-16 09:20"')
+    p.add_argument("--offline", action="store_true", help="no network (needs --daily)")
+    p.add_argument("--no-fetch", action="store_true", help="do not fetch the NSE holiday list")
+    p.add_argument("--holidays", default=HOLIDAY_CACHE)
+    p.add_argument("--write", nargs="?", const="trader-in/entry.json", metavar="PATH")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("watchlist", help="check every hit in trader-in/watchlist.json")
     common(p)
     p.add_argument("--watchlist", default="trader-in/watchlist.json")
@@ -1544,7 +1779,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
-        return {"check": cmd_check, "watch": cmd_watch, "watchlist": cmd_watchlist}[a.cmd](a)
+        return {"check": cmd_check, "watch": cmd_watch, "watchlist": cmd_watchlist, "daily": cmd_daily}[a.cmd](a)
     except EntryError as e:
         print("entry.py: %s" % e, file=sys.stderr)
         return 1

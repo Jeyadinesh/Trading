@@ -8,7 +8,7 @@ description: >-
   order after Zerodha's square-off (15:12 CAS, 15:25 others). Breakers: losing streak, cooldown
   after a loss, no re-entry in a loser. Gates: a live broker reconcile, results days, ASM / GSM /
   F&O ban, and optionally the time machine's evidence. No entry near the upper circuit, no intraday
-  on BE / BZ. Exits are never blocked. Prints PASS or BLOCK with the reason. Use when the user says
+  on BE / BZ. Exits are never blocked. Prints PASS or BLOCK with the reason. Swing: heat, sector, gap and event-in-hold limits. Use when the user says
   "check my order", "is this safe", "risk check", "can I take this trade", "how much have I risked
   today", or before /india-broker, always.
 argument-hint: "[path to orders.json]"
@@ -259,6 +259,28 @@ started and it closes the position itself.
 - Every number comes from the config, the order, the portfolio, the prices or the broker log.
 - Free Yahoo prices are unofficial and can lag; the exchange's price is the one that fills, and a
   stop can fill worse than its price in a fast market.
+
+## Swing checks (CNC, held for days)
+
+A swing order (its plan has `horizon: "swing"`) is checked against the config's `swing` section.
+- **Entry window.** Its own window: `no_entries_after` 15:25. A plan made the day before is fine
+  until its `valid_until`.
+- **Gap.** The loss on a 1-in-20 opening gap through the stop must fit `max_gap_loss_r` and the
+  rupee gap limit.
+- **Events in the hold.** Results, an ex-date, a lock-in expiry, a pledge invocation or a macro
+  date in the hold block the order when its max loss is over `event_hold_risk_pct` of the cap.
+  Market-wide (`"*"`) rows only warn.
+- **The book.**
+  - Holdings with no stop block new swing entries (`require_stop_on_holdings`).
+  - At most `max_positions` holdings.
+  - The open risk at all stops (the heat) stays under `max_portfolio_heat_pct`.
+  - Risk per industry stays under `max_sector_risk_pct` (`--sectors trader-in/sectors.json`).
+- **Weekly loss and drawdown.** `max_weekly_loss_inr` and `max_drawdown_pct` stop new entries after
+  a bad week or a drawdown from the peak. Both are counted from fills matched across days.
+- **Overdue.** A holding past its `max_hold_until` is flagged.
+
+The result carries a `book` block: heat, positions, holdings with no stop, sector risk, overdue
+holdings, the week's realized P&L and the drawdown.
 
 ## What it never does
 

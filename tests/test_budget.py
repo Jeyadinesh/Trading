@@ -27,6 +27,11 @@ CONTRACT_CFG = {
     "no_reentry_after_stop": True, "slippage_bps": 0, "max_chase_r": 0.1, "exit_mode": "stop-only",
     "require_reconcile_live": True, "block_on_results_day": True, "require_evidence": False,
     "min_evidence_r": 0.0, "negative_evidence_risk_pct": 50, "allow_unverified_calendar": False,
+    "dp_charge_inr": 15.93, "max_weekly_loss_inr": None, "max_drawdown_pct": None,
+    "swing": {"max_hold_sessions": 10, "valid_for_sessions": 2, "stop_basis": "intraday", "time_stop": "7s@1R",
+              "trail": "close-below:ma20", "max_position_pct": 25, "max_positions": 5, "max_portfolio_heat_pct": 5.0,
+              "max_sector_risk_pct": 2.5, "gap_loss_x": 2.0, "max_gap_loss_r": None, "event_hold_risk_pct": 50,
+              "require_stop_on_holdings": True, "no_entries_after": "15:25", "gtt_stop_limit_pct": None},
 }
 SHARED = os.path.join(FIX, "shared")
 FO = os.path.join(SHARED, "fo_mktlots-2026-10-23.csv")

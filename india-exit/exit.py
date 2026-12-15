@@ -89,7 +89,8 @@ BACKOFF = 5.0
 HOSTS = ("query1", "query2")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"flat_by": "auto", "min_reward_risk": 1.0,    # auto: 15:00 for a CAS stock, 15:10 otherwise
-            "breakeven_at_r": None, "near_stop_r": None, "partial": None, "time_stop": None, "slippage_bps": 0}
+            "breakeven_at_r": None, "near_stop_r": None, "partial": None, "time_stop": None, "slippage_bps": 0,
+            "horizon": "intraday", "swing": None}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 PAISA = Decimal("0.01")
@@ -561,9 +562,18 @@ def parse_stop(text):
         return "or_mid", None
     if t in ("or-low", "or_low", "low"):
         return "or_low", None
+    m = re.match(r"^(swing-low|ma|atr-d):\s*([0-9]*\.?[0-9]+)$", t)
+    if m:
+        kind, val = m.group(1).replace("-", "_"), D(m.group(2), "--stop")
+        if val <= 0:
+            raise PlanError("--stop %s needs a number above 0" % m.group(1))
+        if kind in ("swing_low", "ma") and (val != val.to_integral_value() or val > 250):
+            raise PlanError("--stop %s:N counts sessions: a whole number up to 250" % m.group(1))
+        return kind, val
     m = re.match(r"^(price|pct|atr):\s*(?:₹|rs\.?)?\s*([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K; for a swing plan also swing-low:N, "
+                        "ma:N or atr-d:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -574,6 +584,8 @@ def parse_stop(text):
 
 def parse_target(text):
     t = str(text).strip()
+    if t.lower() in ("structure", "resistance"):
+        return "structure", None
     m = re.match(r"^([0-9]*\.?[0-9]+)\s*[Rr]$", t)
     if m:
         r = D(m.group(1), "--target")
@@ -583,7 +595,7 @@ def parse_target(text):
     m = re.match(r"^price:\s*(?:₹|rs\.?)?\s*([0-9][0-9,]*\.?[0-9]*)$", t.lower())
     if m:
         return "price", D(m.group(1), "--target")
-    raise PlanError("--target is 2R, 1R, 1.5R ... or price:X (got %r)" % text)
+    raise PlanError("--target is 2R, 1R, 1.5R ..., price:X, or structure for a swing plan (got %r)" % text)
 
 
 def r_label(r):
@@ -624,6 +636,8 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
         raw = e * (1 - stop_param / 100)
         label = "%s%% under the entry" % num(stop_param)
         detail = "%s x (1 - %s%%) = %s" % (inr(e), num(stop_param), raw_inr(raw))
+    elif stop_rule == "computed":
+        raw, label, detail = stop_param
     elif stop_rule == "atr":
         if atr is None:
             raise PlanError("an atr stop needs the session's bars")
@@ -918,6 +932,206 @@ def atr_of(bars, n=ATR_BARS):
     return sum(use) / len(use), len(use)
 
 
+# ---------------------------------------------------------------- swing (CNC) plans: daily bars, sessions, gaps
+
+SWING_DEFAULTS = {"max_hold_sessions": 10, "valid_for_sessions": 1, "gap_lookback": 250}
+PIVOT_SIDE = 3          # a swing high is a daily high above the 3 highs on each side of it
+RESISTANCE_LOOKBACK = 250
+
+
+def _chart_from_doc(doc, ysym):
+    """A Yahoo chart document, or a bundle {yahoo_symbol: chart document} -> the chart's result for ysym."""
+    if isinstance(doc, dict) and "chart" not in doc:
+        doc = doc.get(ysym) or doc.get(ysym.upper())
+        if doc is None:
+            raise PlanError("the daily file has no chart for %s" % ysym)
+    try:
+        res = doc["chart"]["result"]
+    except (KeyError, TypeError):
+        raise PlanError("the daily chart for %s is not a Yahoo chart" % ysym)
+    if not res:
+        raise PlanError("Yahoo has no daily data for %s" % ysym)
+    return res[0] or {}
+
+
+def load_daily(sym, exch, day, offline=None, now_utc=None):
+    """Completed daily bars of the stock up to and including `day`, oldest first:
+    [{"d": date, "o", "h", "l", "c", "v"}]. offline: a Yahoo chart JSON (.json / .json.gz) for this
+    stock, or a bundle {yahoo_symbol: chart}. Online: Yahoo range=2y interval=1d, one request.
+    Today's bar counts only once the session is over (after 15:30 IST)."""
+    ysym = yahoo_symbol(sym, exch)
+    if offline:
+        try:
+            doc = json.loads(read_text(offline))
+        except (OSError, ValueError) as e:
+            raise PlanError("could not read the daily file %s: %s" % (offline, e))
+    else:
+        try:
+            doc = json.loads(yahoo_get("/v8/finance/chart/%s?range=2y&interval=1d" % urllib.parse.quote(ysym, safe="")))
+        except ValueError:
+            raise PlanError("Yahoo returned something unexpected for %s daily bars" % sym)
+    r = _chart_from_doc(doc, ysym)
+    q = ((r.get("indicators") or {}).get("quote") or [{}])[0] or {}
+    now_local = to_ist(now_utc or utc_now())
+    out = {}
+    for i, t in enumerate(r.get("timestamp") or []):
+        def at(key):
+            arr = q.get(key) or []
+            return arr[i] if i < len(arr) else None
+        c = at("close")
+        if t is None or c is None:
+            continue
+        d = to_ist(utc_of(t)).date()
+        if d > day:
+            continue
+        if d == now_local.date() and now_local.time() < CLOSE:
+            continue                           # today's bar is still forming
+        o, h, lo = at("open"), at("high"), at("low")
+        out[d] = {"d": d, "o": float(o if o is not None else c), "h": float(h if h is not None else c),
+                  "l": float(lo if lo is not None else c), "c": float(c), "v": float(at("volume") or 0)}
+    return [out[k] for k in sorted(out)]
+
+
+def is_session(d):
+    return d.weekday() < 5 and d.isoformat() not in NSE_HOLIDAYS
+
+
+def holiday_year_known(year):
+    return any(k.startswith("%d-" % year) for k in NSE_HOLIDAYS)
+
+
+def add_sessions(d, n):
+    """The n-th NSE trading session after d (n = 0: d itself, or the next session if d is closed)."""
+    cur = d
+    while not is_session(cur):
+        cur += datetime.timedelta(days=1)
+    for _ in range(n):
+        cur += datetime.timedelta(days=1)
+        while not is_session(cur):
+            cur += datetime.timedelta(days=1)
+    return cur
+
+
+def daily_atr(bars, n=ATR_BARS):
+    """(ATR over the last n daily bars, with the overnight gap in the true range, bars used)."""
+    if len(bars) < 2:
+        return None, 0
+    trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars, bars[1:])]
+    use = trs[-n:]
+    return sum(use) / len(use), len(use)
+
+
+def swing_stop(rule, param, bars, entry):
+    """A swing stop on daily bars -> (raw price, label, detail)."""
+    if not bars:
+        raise PlanError("a %s stop needs daily bars" % rule)
+    if rule == "swing_low":
+        n = int(param)
+        use = bars[-n:]
+        lo = min(b["l"] for b in use)
+        when = [b["d"] for b in use if b["l"] == lo][-1]
+        return D(round(lo, 2)), "lowest low of the last %d sessions" % n, "%s on %s" % (raw_inr(D(round(lo, 2))), when)
+    if rule == "ma":
+        n = int(param)
+        if len(bars) < n:
+            raise PlanError("a %d-day average needs %d daily bars; found %d" % (n, n, len(bars)))
+        ma = sum(b["c"] for b in bars[-n:]) / n
+        return D(round(ma, 4)), "%d-day average" % n, "average of the last %d closes = %s" % (n, raw_inr(D(round(ma, 2))))
+    if rule == "atr_d":
+        atr, k = daily_atr(bars)
+        if atr is None:
+            raise PlanError("a daily ATR stop needs at least 2 daily bars")
+        raw = D(entry) - param * D(round(atr, 6))
+        return raw, "%s x daily ATR(%d) under the entry" % (num(param), k), "daily ATR ₹%s" % num(D(round(atr, 4)))
+    raise PlanError("unknown swing stop %r" % rule)
+
+
+def resistance_above(bars, price, lookback=RESISTANCE_LOOKBACK, side=PIVOT_SIDE):
+    """The nearest overhead supply above `price` in the last `lookback` sessions: a prior swing high
+    (a daily high above the `side` highs on each side), else the 52-week high. None when the price is
+    above all of it (a new high: no overhead supply)."""
+    use = bars[-lookback:]
+    piv = []
+    for i in range(side, len(use) - side):
+        h = use[i]["h"]
+        if all(h > use[j]["h"] for j in range(i - side, i + side + 1) if j != i):
+            piv.append((h, use[i]["d"]))
+    above = [p for p in piv if p[0] > float(price)]
+    if above:
+        h, d = min(above)
+        return {"price": round(h, 2), "date": d.isoformat(), "kind": "prior swing high"}
+    if use:
+        hi = max(use[-250:], key=lambda b: b["h"])
+        if hi["h"] > float(price):
+            return {"price": round(hi["h"], 2), "date": hi["d"].isoformat(), "kind": "52-week high"}
+    return None
+
+
+def _pct(sorted_vals, q):
+    if not sorted_vals:
+        return None
+    k = (len(sorted_vals) - 1) * q
+    lo, hi = int(k), min(int(k) + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
+def gap_stats(bars, stop, risk, lookback=SWING_DEFAULTS["gap_lookback"]):
+    """The stock's overnight gaps down over the last `lookback` sessions, and what a gap does to this
+    plan: gap_risk_r = the loss in R if the price sits at the stop and opens p95 lower (1 = no gap).
+    A gap down is the open under the previous close."""
+    use = bars[-(lookback + 1):]
+    downs = [max(0.0, 1 - b["o"] / p["c"]) for p, b in zip(use, use[1:]) if p["c"] > 0]
+    if len(downs) < 20:
+        return None
+    s = sorted(downs)
+    neg = sorted(d for d in downs if d > 0)
+    p95, worst = _pct(s, 0.95), s[-1]
+    r = float(risk)
+    return {"sessions": len(downs), "median_down_pct": round((_pct(neg, 0.5) or 0) * 100, 2),
+            "p95_down_pct": round(p95 * 100, 2), "max_down_pct": round(worst * 100, 2),
+            "share_down_over_1pct": round(sum(1 for d in downs if d > 0.01) / len(downs) * 100, 1),
+            "gap_risk_r": round(1 + float(stop) * p95 / r, 2), "worst_r": round(1 + float(stop) * worst / r, 2)}
+
+
+def events_in_window(path, sym, start, end):
+    """Rows of trader-in/events.json ({"symbol", "date", "type", "note"}) for this symbol, or market-wide
+    ("*"), dated start..end inclusive."""
+    if not path or not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    rows = doc.get("events") if isinstance(doc, dict) else doc
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict) or str(r.get("symbol", "")).upper() not in (sym.upper(), "*"):
+            continue
+        try:
+            d = datetime.date.fromisoformat(str(r.get("date"))[:10])
+        except ValueError:
+            continue
+        if start <= d <= end:
+            out.append({"symbol": str(r.get("symbol")).upper(), "date": d.isoformat(),
+                        "type": r.get("type") or "event", "note": r.get("note") or ""})
+    return sorted(out, key=lambda x: x["date"])
+
+
+EVENT_LABEL = {"rbi_mpc": "RBI policy decision", "fomc": "US Fed (FOMC) decision", "cpi": "CPI inflation data",
+               "gdp": "GDP data", "budget": "Union Budget", "ex_date": "ex-date", "lockin_expiry": "lock-in expiry",
+               "ofs": "offer for sale", "board_meeting": "board meeting", "fo_expiry": "F&O expiry",
+               "pledge_invoked": "pledge invocation"}
+
+
+def event_label(t):
+    return EVENT_LABEL.get(t, str(t).replace("_", " "))
+
+
+GAP_EVENT_TYPES = {"results", "board_meeting", "ex_date", "dividend", "bonus", "split", "lockin_expiry", "ofs",
+                   "rbi_mpc", "budget", "fomc", "cpi", "gdp", "macro", "pledge_invoked"}
+
+
 # ---------------------------------------------------------------- plan
 
 def read_json(path, what):
@@ -1013,11 +1227,15 @@ def gather(a):
                 "entry_source": "flags" if a.entry is not None else str(doc.get("source") or "yahoo").lower(),
                 "max_entry": doc.get("max_entry") if a.entry is None else None,
                 "stale": bool(doc.get("stale")) and a.entry is None,
+                "horizon": doc.get("horizon"), "valid_until": doc.get("valid_until"),
+                "stop_level": doc.get("stop_level"), "fill_at": doc.get("fill_at"),
                 "source": path}
         if info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
-    if info["interval"] not in INTERVALS:
-        raise PlanError("interval is 5m or 1m")
+    if info["interval"] == "1d" and (getattr(a, "horizon", None) or info.get("horizon") or "swing") == "swing":
+        info["horizon"] = "swing"           # a daily entry from india-entry daily: a swing plan
+    elif info["interval"] not in INTERVALS:
+        raise PlanError("interval is 5m or 1m (1d for a swing plan)")
     return info
 
 
@@ -1132,10 +1350,19 @@ def _cas(a, sym, warnings):
     return cas_status(sym, None, cfg, fo)
 
 
+SWING_STOPS = {"swing_low", "ma", "atr_d"}
+INTRADAY_STOPS = {"or_mid", "or_low", "atr"}
+
+
 def build_plan(a, now_utc):
     info = gather(a)
     cfg = read_config(a.config)
     load_holiday_cache(os.path.join(os.path.dirname(a.config) or ".", "holidays.json"))
+    horizon = str(getattr(a, "horizon", None) or info.get("horizon") or cfg.get("horizon") or "intraday").lower()
+    if horizon not in ("intraday", "swing"):
+        raise PlanError("--horizon is intraday or swing, not %r" % horizon)
+    if horizon == "swing":
+        return build_swing_plan(a, info, cfg, now_utc)
     stop_text = a.stop
     if not stop_text:
         if info["setup"] != "orb":
@@ -1143,7 +1370,14 @@ def build_plan(a, now_utc):
                             % info["setup"])
         stop_text = "or-mid"
     stop_rule, stop_param = parse_stop(stop_text)
+    if stop_rule in SWING_STOPS:
+        raise PlanError("--stop %s is a daily (swing) stop: add --horizon swing for a CNC plan held for days"
+                        % stop_text)
     target_rule, target_param = parse_target(a.target or "2R")
+    if target_rule == "structure":
+        raise PlanError("--target structure reads daily resistance: it is for a swing plan (--horizon swing)")
+    if getattr(a, "trail", None):
+        raise PlanError("--trail is for a swing plan (daily closes): add --horizon swing")
     if info["date"]:
         try:
             day = datetime.date.fromisoformat(str(info["date"]))
@@ -1256,6 +1490,180 @@ def build_plan(a, now_utc):
     return plan, warnings
 
 
+def build_swing_plan(a, info, cfg, now_utc):
+    """A CNC (delivery) plan held for days: a stop on daily structure, no flat-by, a hold limit in NSE
+    sessions, the stock's overnight gap risk in R, events inside the hold, and the room to resistance."""
+    scfg = dict(SWING_DEFAULTS)
+    scfg.update(cfg.get("swing") or {})
+    warnings = []
+    if info["date"]:
+        try:
+            day = datetime.date.fromisoformat(str(info["date"]))
+        except ValueError:
+            raise PlanError("date wants YYYY-MM-DD, not %r" % info["date"])
+    else:
+        day = to_ist(now_utc).date()
+    try:
+        max_days = int(a.max_days if getattr(a, "max_days", None) is not None else scfg["max_hold_sessions"])
+        valid_for = int(a.valid_for if getattr(a, "valid_for", None) is not None else scfg["valid_for_sessions"])
+    except (TypeError, ValueError):
+        raise PlanError("--max-days and --valid-for count sessions: whole numbers")
+    if not 1 <= max_days <= 60:
+        raise PlanError("--max-days is a hold of 1 to 60 sessions, not %d" % max_days)
+    if not 1 <= valid_for <= 20:
+        raise PlanError("--valid-for is 1 to 20 sessions, not %d" % valid_for)
+    max_hold_until = add_sessions(day, max_days)
+    valid_until = str(info.get("valid_until") or add_sessions(day, valid_for - 1).isoformat())
+    for y in sorted({day.year, max_hold_until.year}):
+        if not holiday_year_known(y):
+            warnings.append("No NSE holiday list for %d: sessions are counted on weekdays only, so the hold-until "
+                            "date may be early. Refresh trader-in/holidays.json once NSE publishes it." % y)
+    stop_text, stop_from = a.stop, None
+    if not stop_text:
+        if info.get("stop_level") is not None:
+            stop_text, stop_from = "price:%s" % info["stop_level"], "structure low from the scanner"
+        else:
+            raise PlanError("a swing plan needs a stop under the structure: --stop swing-low:10, ma:20, atr-d:2, "
+                            "price:X or pct:X")
+    stop_rule, stop_param = parse_stop(stop_text)
+    if stop_rule in INTRADAY_STOPS:
+        raise PlanError("--stop %s is an intraday stop (opening range or 5-minute ATR): a swing plan uses "
+                        "swing-low:N, ma:N, atr-d:K, price:X or pct:X" % stop_text)
+    target_rule, target_param = parse_target(a.target or "2R")
+    cas = _cas(a, info["symbol"], warnings)
+    tick, tick_src = None, "nse-table"
+    if a.broker_instrument:
+        kinst = broker_instrument(a.broker_instrument, info["symbol"], info["exchange"])
+        if kinst["date"] == day.isoformat():
+            info["broker_instrument"] = kinst
+            if kinst["tick"]:
+                tick, tick_src = kinst["tick"], "broker"
+        else:
+            warnings.append("The broker instrument file is from %s, not the plan's day %s: the NSE tick table and "
+                            "sec_list.csv are used instead." % (kinst["date"], day.isoformat()))
+    bars = []
+    try:
+        bars = load_daily(info["symbol"], info["exchange"], day, getattr(a, "daily", None), now_utc)
+    except PlanError as e:
+        if stop_rule in SWING_STOPS or target_rule == "structure":
+            raise
+        warnings.append("No daily bars (%s): gap risk and overhead resistance not checked." % e)
+    if info.get("prev_close") is None:
+        before = [b for b in bars if b["d"] < day]
+        if before:
+            info["prev_close"] = round(before[-1]["c"], 2)
+    if stop_rule in SWING_STOPS:
+        stop_rule, stop_param = "computed", swing_stop(stop_rule, stop_param, bars, info["entry"])
+        rule_name = parse_stop(stop_text)[0]
+    else:
+        rule_name = stop_rule
+    band, series, pc, lower, upper, circuit_src = band_info(a, info, day, None, warnings)
+    res_t = None
+    if target_rule == "structure":
+        res_t = resistance_above(bars, info["entry"])
+        if res_t is None:
+            raise PlanError("no overhead resistance in the last year: %s is above its 52-week high. Give an R "
+                            "target (2R) instead" % info["symbol"])
+        tk = D(tick) if tick is not None else tick_size(D(res_t["price"]))
+        target_rule, target_param = "price", D(res_t["price"]) - tk
+    c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, None, None, None, None, None, tick)
+    if res_t:
+        c["target_label"] = "one tick under the %s %s (%s): %sR" % (res_t["kind"], inr(res_t["price"]),
+                                                                  res_t["date"], ratio(c["reward_risk"]))
+    if stop_from:
+        c["stop_label"] = stop_from
+    if lower is not None and c["stop"] < D(lower):
+        warnings.append("The stop %s is below today's lower circuit %s: it cannot fill today, only on a later "
+                        "session." % (inr(c["stop"]), inr(lower)))
+    manage = manage_plan(a, cfg, c, None, None,
+                         swing={"cfg": scfg, "day": day, "max_days": max_days, "bars": bars})
+    tr = (manage or {}).get("trail") or {}
+    if tr.get("level_now") is not None and D(str(tr["level_now"])) >= c["entry"]:
+        tr["active"] = False
+        warnings.append("The trail level %s (the %s-day average) is above the entry %s: it is not a stop yet. "
+                        "It starts once a daily close is above it; until then the stop %s is the stop."
+                        % (inr(tr["level_now"]), tr.get("n"), inr(c["entry"]), inr(c["stop"])))
+    stop_basis = str(getattr(a, "stop_basis", None) or scfg.get("stop_basis") or "intraday").lower()
+    if stop_basis not in ("intraday", "close"):
+        raise PlanError("--stop-basis is intraday or close, not %r" % stop_basis)
+    plan = {"created_by": "india-exit", "symbol": info["symbol"], "exchange": info["exchange"], "currency": "INR",
+            "side": "buy", "date": day.isoformat(), "horizon": "swing", "setup": info["setup"],
+            "entry": float(c["entry"]), "entry_time": None, "entry_bar": None, "interval": "1d",
+            "fill_at": info.get("fill_at"), "opening_range": None,
+            "stop": float(c["stop"]), "stop_rule": rule_name, "stop_label": c["stop_label"],
+            "target": float(c["target"]), "target_r": float(c["target_r"]), "target_label": c["target_label"],
+            "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]), "flat_by": None,
+            "valid_until": valid_until, "max_hold_sessions": max_days, "max_hold_until": max_hold_until.isoformat(),
+            "stop_basis": stop_basis, "tick": float(c["tick"]), "tick_source": tick_src, "product": "CNC",
+            "cas": cas, "entry_source": info.get("entry_source") or "flags", "circuit_source": circuit_src,
+            "prev_close": float(pc) if pc is not None else None, "band_pct": band, "series": series,
+            "lower_circuit": float(lower) if lower is not None else None,
+            "upper_circuit": float(upper) if upper is not None else None,
+            "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "note": NOTE + " Held overnight, a stock can open past the stop."}
+    if manage:
+        plan["manage"] = manage
+    if bars:
+        atr, n = daily_atr(bars)
+        if atr is not None:
+            plan["daily_atr"] = round(atr, 4)
+            plan["stop_atr_multiple"] = round(float(c["risk"]) / atr, 2)
+            if float(c["risk"]) < 0.5 * atr:
+                warnings.append("The stop is %sx the daily ATR (%s) under the entry: inside one normal day's range, "
+                                "so ordinary noise can take it out." % (plan["stop_atr_multiple"], inr(round(atr, 2))))
+        gaps = gap_stats(bars, c["stop"], c["risk"], int(scfg.get("gap_lookback") or 250))
+        if gaps:
+            plan["gap_risk"] = gaps
+            plan["gap_risk_r"] = gaps["gap_risk_r"]
+        res = resistance_above(bars, c["entry"])
+        if res:
+            res["room_r"] = round((res["price"] - float(c["entry"])) / float(c["risk"]), 2)
+            plan["resistance"] = res
+            if float(c["target"]) > res["price"]:
+                warnings.append("The target %s is past the %s at %s (%s): sellers often wait there. "
+                                "--target structure puts it one tick under." % (inr(c["target"]), res["kind"],
+                                                                               inr(res["price"]), res["date"]))
+            try:
+                mrr_v = D(cfg.get("min_reward_risk") or 1)
+            except PlanError:
+                mrr_v = Decimal(1)
+            if D(res["room_r"]) < mrr_v:
+                warnings.append("Only %sR of room to the %s at %s: under your min_reward_risk %s."
+                                % (res["room_r"], res["kind"], inr(res["price"]), num(mrr_v)))
+    events = events_in_window(getattr(a, "events", None), info["symbol"], day, max_hold_until)
+    plan["events_in_hold"] = events
+    for ev in events:
+        if ev["type"] in GAP_EVENT_TYPES:
+            warnings.append("%s %s on %s is inside the hold (to %s): a stop does not protect against the gap."
+                            % ("Market-wide:" if ev["symbol"] == "*" else info["symbol"], event_label(ev["type"]),
+                               ev["date"], max_hold_until.isoformat()))
+    try:
+        bps = D(cfg.get("slippage_bps") or 0, "slippage_bps")
+    except PlanError:
+        bps = Decimal(0)
+    if bps > 0:
+        plan["slippage_bps"] = float(bps)
+        plan["risk_per_share_effective"] = float(paise(c["risk"] + (c["entry"] + c["stop"]) * bps / Decimal(10000)))
+    me = info.get("max_entry")
+    if me is not None and paise(me) >= c["entry"]:
+        plan["max_entry"] = float(paise(me))
+    if info.get("stale"):
+        warnings.append("india-entry marked this trigger STALE: the price had already run past its max entry. "
+                        "Re-plan with --entry at the real price, or skip it.")
+    if upper is not None and c["entry"] >= upper * Decimal("0.99"):
+        warnings.append("The entry %s is within 1%% of the upper circuit %s: india-risk blocks entries at or near it."
+                        % (inr(c["entry"]), inr(upper)))
+    if stop_basis == "close":
+        warnings.append("Closing-basis stop: india-alerts checks it on the daily close. A GTT at the broker still "
+                        "triggers intraday, so place it at a wider disaster level or keep it at the stop.")
+    if c["reward_risk"] < D(cfg.get("min_reward_risk") or 1):
+        warnings.append("Reward:risk %s is under your min_reward_risk %s in the config: india-risk checks that."
+                        % (ratio(c["reward_risk"]), num(D(cfg.get("min_reward_risk") or 1))))
+    if not is_session(day):
+        warnings.append("%s is not an NSE trading day (weekend or holiday)." % day.isoformat())
+    return plan, warnings
+
+
 def _r_value(text, what):
     t = str(text).strip().upper().rstrip("R").strip()
     v = D(t, what)
@@ -1269,16 +1677,25 @@ def _tick_round(price, tick, mode):
     return ((D(price) / tick).quantize(Decimal("1"), rounding=rounding) * tick).quantize(PAISA)
 
 
-def manage_plan(a, cfg, c, entry_time, flat_by):
+def manage_plan(a, cfg, c, entry_time, flat_by, swing=None):
     """india-exit's trade management -> plan["manage"] (prices on the tick grid) or None.
     Rules: every level sits between the stop and the target; the time stop is after the entry and before
-    flat-by. All of it is advice that india-alerts rings on; none of it is an order."""
+    flat-by. All of it is advice that india-alerts rings on; none of it is an order.
+    swing: {"cfg": the config's swing section, "day", "max_days", "bars"} for a swing plan: the time stop
+    counts sessions ("7s@1R"), and a trail on daily closes ("close-below:ma20" or "chandelier:3") can be set."""
     if getattr(a, "no_manage", False):
         return None
-    pick = lambda flag, key: flag if flag is not None else cfg.get(key)
+    scfg = (swing or {}).get("cfg") or {}
+    if swing is not None:
+        pick = lambda flag, key: flag if flag is not None else scfg.get(key, cfg.get(key) if key != "time_stop" else None)
+    else:
+        pick = lambda flag, key: flag if flag is not None else cfg.get(key)
     be, ns, pa, ts = (pick(a.breakeven_at, "breakeven_at_r"), pick(a.near_stop, "near_stop_r"),
                       pick(a.partial, "partial"), pick(a.time_stop, "time_stop"))
-    if not any(x not in (None, "", False) for x in (be, ns, pa, ts)):
+    tr_rule = pick(getattr(a, "trail", None), "trail") if swing is not None else None
+    if getattr(a, "trail", None) and swing is None:
+        raise PlanError("--trail is for a swing plan (daily closes): add --horizon swing")
+    if not any(x not in (None, "", False) for x in (be, ns, pa, ts, tr_rule)):
         return None
     entry, stop, risk, tick, tr = c["entry"], c["stop"], c["risk"], c["tick"], c["target_r"]
     m = {}
@@ -1308,7 +1725,9 @@ def manage_plan(a, cfg, c, entry_time, flat_by):
         m["partial_label"] = {Decimal(50): "half", Decimal(25): "a quarter"}.get(share, "%s%%" % num(share))
         m["partial_at_r"] = float(r)
         m["partial_price"] = float(_tick_round(entry + r * risk, tick, "down"))
-    if ts not in (None, "", False):
+    if ts not in (None, "", False) and swing is not None:
+        m["time_stop"] = swing_time_stop(ts, c, tr, swing)
+    elif ts not in (None, "", False):
         if isinstance(ts, dict):
             at_txt, r_txt = ts.get("at"), str(ts.get("min_r", 0))
         else:
@@ -1325,7 +1744,55 @@ def manage_plan(a, cfg, c, entry_time, flat_by):
             raise PlanError("--time-stop %s is not after the entry at %s" % (hm(at), hm(entry_time)))
         m["time_stop"] = {"at": hm(at), "min_r": float(r),
                           "price": float(_tick_round(entry + r * risk, tick, "up"))}
+    if tr_rule not in (None, "", False):
+        m["trail"] = swing_trail(tr_rule, swing.get("bars") or [])
     return m
+
+
+def swing_time_stop(ts, c, target_r, swing):
+    """"7s@1R" -> out if not at entry + 1R by the close of the 7th session after the entry."""
+    if isinstance(ts, dict):
+        n_txt, r_txt = ts.get("sessions"), str(ts.get("min_r", 0))
+    else:
+        mt = re.match(r"^\s*(\d+)\s*s(?:essions?)?\s*(?:@\s*([\d.]+)\s*R?)?\s*$", str(ts), re.I)
+        if not mt:
+            raise PlanError("a swing time stop counts sessions, like 7s@1R (out if not up 1R by the 7th session), "
+                            "not %r" % ts)
+        n_txt, r_txt = mt.group(1), mt.group(2) or "0"
+    n, r = int(n_txt), D(str(r_txt).upper().rstrip("R") or "0", "--time-stop")
+    if n < 1 or n >= swing["max_days"]:
+        raise PlanError("the time stop's %d sessions must be from 1 to under the %d-session hold"
+                        % (n, swing["max_days"]))
+    if r < 0 or r >= target_r:
+        raise PlanError("--time-stop's R must be from 0 to under the %sR target, not %s" % (num(target_r), num(r)))
+    return {"sessions": n, "by": add_sessions(swing["day"], n).isoformat(), "min_r": float(r),
+            "price": float(_tick_round(c["entry"] + r * c["risk"], c["tick"], "up"))}
+
+
+def swing_trail(rule, bars):
+    """close-below:ma10|ma20|ma50 (out on a daily close under that average) or chandelier:K (a stop K x the
+    daily ATR under the highest high since the entry). Each is checked on the daily close."""
+    t = str(rule).strip().lower()
+    mt = re.match(r"^close-below:\s*ma(\d+)$", t)
+    if mt:
+        n = int(mt.group(1))
+        if not 2 <= n <= 200:
+            raise PlanError("--trail close-below:maN wants N from 2 to 200")
+        out = {"kind": "close_below_ma", "n": n, "basis": "close"}
+        if len(bars) >= n:
+            out["level_now"] = round(sum(b["c"] for b in bars[-n:]) / n, 2)
+        return out
+    mt = re.match(r"^chandelier:\s*([\d.]+)$", t)
+    if mt:
+        k = float(mt.group(1))
+        if not 0 < k <= 10:
+            raise PlanError("--trail chandelier:K wants K above 0, up to 10")
+        atr, _ = daily_atr(bars)
+        out = {"kind": "chandelier", "k": k, "basis": "close"}
+        if atr is not None:
+            out["atr"] = round(atr, 4)
+        return out
+    raise PlanError("--trail is close-below:ma10, close-below:ma20 ... or chandelier:3, not %r" % rule)
 
 
 def describe(plan):
@@ -1339,9 +1806,11 @@ def describe(plan):
         when = " at %s" % plan["entry_time"]
         if plan.get("entry_bar") is not None:
             when += " (bar %d)" % plan["entry_bar"]
-    out = ["Exit plan: %s (%s) long, %s, %s on %s bars" % (
+    swing = plan.get("horizon") == "swing"
+    out = ["Exit plan: %s (%s) long, %s, %s on %s bars%s" % (
         plan["symbol"], plan.get("exchange") or "NSE", day.strftime("%a %Y-%m-%d"), setup,
-        "5-minute" if plan["interval"] == "5m" else "1-minute")]
+        {"5m": "5-minute", "1m": "1-minute", "1d": "daily"}.get(plan.get("interval"), "5-minute"),
+        ", SWING (CNC, held for days)" if swing else "")]
     out.append("  Entry         %s%s (%s)" % (inr(plan["entry"]), when,
                                          SOURCE_LABEL.get(plan.get("entry_source") or "flags", "your price")))
     out.append("  Stop          %s  %s%s" % (inr(plan["stop"]), plan["stop_label"],
@@ -1349,8 +1818,29 @@ def describe(plan):
     out.append("  Target        %s  %s" % (inr(plan["target"]), plan["target_label"]))
     out.append("  Risk a share  %s (%s%% of the entry)" % (inr(plan["risk_per_share"]), pct))
     out.append("  Reward:risk   %s" % ratio(plan["reward_risk"]))
-    out.append("  Flat by       %s IST, win or lose: no overnight hold (Zerodha squares off MIS at %s)"
-               % (plan["flat_by"], plan.get("square_off") or "15:12"))
+    if swing:
+        out.append("  Hold          CNC (delivery), up to %s sessions: out by the close of %s, win or lose"
+                   % (plan.get("max_hold_sessions"), plan.get("max_hold_until")))
+        out.append("  Entry valid   until the close of %s; after that the setup has expired" % plan.get("valid_until"))
+        out.append("  Stop basis    %s" % ("the daily CLOSE under the stop (india-alerts checks it after 15:30)"
+                                          if plan.get("stop_basis") == "close" else "any trade at or under the stop"))
+        g = plan.get("gap_risk")
+        if g:
+            out.append("  Gap risk      1 session in 20 opened %s%% or more under the last close (%d sessions; worst %s%%): "
+                       "sitting at the stop, that is %sR, not 1R" % (num(D(g["p95_down_pct"])), g["sessions"],
+                                                                     num(D(g["max_down_pct"])), num(D(g["gap_risk_r"]))))
+        if plan.get("daily_atr") is not None:
+            out.append("  Daily ATR     %s: the stop is %sx that under the entry" % (
+                inr(round(plan["daily_atr"], 2)), num(D(plan.get("stop_atr_multiple") or 0))))
+        r = plan.get("resistance")
+        if r:
+            out.append("  Resistance    %s %s (%s): %sR of room" % (r["kind"], inr(r["price"]), r["date"], num(D(r["room_r"]))))
+        for ev in plan.get("events_in_hold") or []:
+            out.append("  Event in hold %s %s%s" % (ev["date"], event_label(ev["type"]),
+                                                    (": " + ev["note"]) if ev.get("note") else ""))
+    else:
+        out.append("  Flat by       %s IST, win or lose: no overnight hold (Zerodha squares off MIS at %s)"
+                   % (plan["flat_by"], plan.get("square_off") or "15:12"))
     if plan.get("max_entry") is not None:
         out.append("  Max entry     %s: do not chase past it" % inr(plan["max_entry"]))
     if plan.get("risk_per_share_effective") is not None:
@@ -1366,9 +1856,21 @@ def describe(plan):
     if m.get("partial_price") is not None:
         out.append("  Partial       sell %s at %s (+%sR)" % (m["partial_label"], inr(m["partial_price"]),
                                                        num(D(m["partial_at_r"]))))
-    if m.get("time_stop"):
+    if m.get("time_stop") and m["time_stop"].get("sessions"):
+        out.append("  Time stop     not at %s (+%sR) by the close of %s (%d sessions): get out" % (
+            inr(m["time_stop"]["price"]), num(D(m["time_stop"]["min_r"])), m["time_stop"]["by"],
+            m["time_stop"]["sessions"]))
+    elif m.get("time_stop"):
         out.append("  Time stop     not at %s (+%sR) by %s IST: get out" % (
             inr(m["time_stop"]["price"]), num(D(m["time_stop"]["min_r"])), m["time_stop"]["at"]))
+    tr = m.get("trail")
+    if tr:
+        if tr["kind"] == "close_below_ma":
+            out.append("  Trail         out on a daily close under the %d-day average%s" % (
+                tr["n"], " (now %s)" % inr(tr["level_now"]) if tr.get("level_now") is not None else ""))
+        else:
+            out.append("  Trail         chandelier: %s x daily ATR under the highest high since the entry, on the close"
+                       % num(D(str(tr["k"]))))
     if plan.get("tick") is not None:
         out.append("  Tick          %s (%s)" % (inr(plan["tick"]), "broker instrument" if plan.get("tick_source") == "broker"
                                               else "NSE tick-size table"))
@@ -1378,7 +1880,7 @@ def describe(plan):
         else:
             how = "%s%% band on the previous close %s" % (num(D(plan["band_pct"])), inr(plan["prev_close"]))
         out.append("  Circuit       %s to %s (%s)" % (inr(plan["lower_circuit"]), inr(plan["upper_circuit"]), how))
-    if plan.get("session_close"):
+    if plan.get("session_close") and not swing:
         out.append("  Session       continuous trading to %s IST (%s)" % (
             plan["session_close"], "CAS stock" if plan.get("cas") else "non-CAS stock" if plan.get("cas") is False
             else "F&O list unknown, CAS rules"))
@@ -1416,7 +1918,9 @@ def cmd_show(a):
         print("No plan at %s yet. Make one: exit.py plan --write" % a.plan)
         return 1
     plan = read_json(a.plan, "plan")
-    for k in ("symbol", "date", "entry", "stop", "target", "risk_per_share", "reward_risk", "flat_by"):
+    need = ("symbol", "date", "entry", "stop", "target", "risk_per_share", "reward_risk")
+    need += ("max_hold_until",) if plan.get("horizon") == "swing" else ("flat_by",)
+    for k in need:
         if plan.get(k) is None:
             raise PlanError("%s is missing %r: make a new plan with exit.py plan --write" % (a.plan, k))
     if a.json:
@@ -1467,6 +1971,14 @@ def main(argv=None):
     p.add_argument("--partial", metavar="PCT@R", help="sell part at a level, e.g. 50%%@1R")
     p.add_argument("--time-stop", metavar="HH:MM@R", help="out if not up this many R by then, e.g. 13:30@0.5R")
     p.add_argument("--no-manage", action="store_true", help="ignore the config's trade-management defaults")
+    p.add_argument("--horizon", choices=["intraday", "swing"],
+                   help="intraday (MIS, flat by the close; the default) or swing (CNC, held for days)")
+    p.add_argument("--max-days", type=int, help="swing: hold at most this many sessions (config swing.max_hold_sessions, 10)")
+    p.add_argument("--valid-for", type=int, help="swing: the entry may fire for this many sessions (1)")
+    p.add_argument("--trail", help="swing: close-below:ma20 (or ma10, ma50) or chandelier:3, checked on the daily close")
+    p.add_argument("--stop-basis", choices=["intraday", "close"], help="swing: stop on any trade (intraday) or on the daily close")
+    p.add_argument("--daily", metavar="FILE", help="swing: a saved Yahoo daily chart JSON (or a bundle {symbol: chart})")
+    p.add_argument("--events", default="trader-in/events.json", help="swing: events inside the hold (india-analyst, india-news)")
     p.add_argument("--config", default="trader-in/config.json")
     p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop or the previous close")
     p.add_argument("--now", help='pretend it is this India time, e.g. "2026-10-19 09:50"')

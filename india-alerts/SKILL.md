@@ -8,7 +8,7 @@ description: >-
   a reminder before Zerodha's MIS square-off (15:12 CAS, 15:25 others), each ringing once. Catches a
   stop touched between checks from 1-minute bars. Knows NSE hours in IST and holidays, and holds
   clock alerts for a year with no holiday list. Uses free Yahoo quotes or live prices from a broker
-  MCP such as Kite. Use when the user says "alert me when", "tell me if RELIANCE hits", "watch my
+  MCP such as Kite. Swing plans: stop, gap-open check and event reminders to the last day. Use when the user says "alert me when", "tell me if RELIANCE hits", "watch my
   stop", "remind me to square off", "is the market open", "is tomorrow a holiday", "get me a price",
   or right after /india-exit writes a plan.
 argument-hint: "[symbol] [price]"
@@ -252,6 +252,29 @@ Each rings once. Tuesday 2026-10-20 is Dussehra (NSE closed); with
 - An alert is a fact about a price or the clock. Say it as a fact.
 - Never present a Yahoo quote as live. Say where each price came from.
 - Confirm every new rule back to the user: symbol, exchange, type, level, day.
+
+## Swing alerts (held for days)
+
+For a swing plan, `add --from-plan` writes rules watched every trading day from the plan's date to
+its `max_hold_until`. There is no flat-by.
+- the stop. With `stop_basis: "close"` it is a `close_below` rule, judged only after 15:30;
+- the target;
+- a `gap_open` check, from the pre-open match to 10:00. It says GAP when the stock opens through the
+  stop, because a GTT's LIMIT may not fill. It warns when the open is within 1 % of the stop;
+- the trail level, as a close under it, when the level is under the entry;
+- the time stop and the last day of the hold, as dated reminders at 15:00;
+- a reminder `--event-sessions` sessions (default 1) before each event in the hold, counted on the
+  NSE calendar: results, an ex-date, a lock-in expiry, and market-wide rows such as RBI policy, the
+  Budget, the FOMC and the F&O expiry.
+
+`add --holdings-swing` does the same for every CNC holding in `trader-in/portfolio.json`, from its
+stored stop, target and last day, and reads `--events trader-in/events.json`. A holding with no stop
+gets a warning.
+
+`add --until DATE` keeps any rule on to that date.
+
+Run `check` at 09:10 (the gap check), a few times in the day, and once after 15:30 (the close-basis
+rules).
 
 ## What it never does
 

@@ -113,7 +113,19 @@ DEFAULTS = {
     "no_reentry_after_stop": False, "slippage_bps": 0, "require_reconcile_live": True,
     "reconcile_max_age_min": 30, "block_on_results_day": True, "event_lookahead_days": 3,
     "require_evidence": False, "min_evidence_r": 0.0, "allow_unverified_calendar": False,
+    "max_weekly_loss_inr": None, "max_drawdown_pct": None, "swing": None,
 }
+# Swing (CNC, held for days) entries: the same keys as india-budget's, so a sized order passes the same limits.
+SWING_DEFAULTS = {
+    "max_position_pct": 25, "max_positions": 5, "max_portfolio_heat_pct": 5.0, "max_sector_risk_pct": 2.5,
+    "gap_loss_x": 2.0, "max_gap_loss_inr": None, "max_gap_loss_r": None, "event_hold_risk_pct": 50,
+    "require_stop_on_holdings": True, "no_entries_before": "09:30", "no_entries_after": "15:25",
+}
+SWING_OVERRIDES = ("max_loss_per_trade_inr", "max_position_pct", "max_order_inr", "min_reward_risk", "slippage_bps",
+                   "no_entries_before", "no_entries_after")
+DP_CHARGE = 15.93          # CDSL DP charge per scrip per delivery-sell day (Zerodha Rs 13.50 + 18 % GST)
+GAP_EVENT_TYPES = {"results", "board_meeting", "ex_date", "dividend", "bonus", "split", "lockin_expiry", "ofs",
+                   "rbi_mpc", "budget", "fomc", "cpi", "gdp", "macro", "pledge_invoked"}
 EVENT_BLOCK_TYPES = {"asm", "gsm", "fo_ban", "surveillance", "suspended"}
 RESULT_TYPES = {"results", "board_meeting"}
 # Kite place_order parameters (github.com/zerodha/kite-mcp-server, mcp/post_tools.go, checked 2026-10-23)
@@ -485,7 +497,7 @@ def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
     0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
     SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
+    brokerage + exchange + SEBI. DP charge on a delivery sell: Rs 13.50 + GST per scrip a day."""
     intraday = str(product).upper() != "CNC"
     turnover = buy_value + sell_value
     brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
@@ -494,7 +506,10 @@ def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     sebi = 0.000001 * turnover
     stamp = (0.00003 if intraday else 0.00015) * buy_value
     gst = 0.18 * (brokerage + exch + sebi)
+    dp = DP_CHARGE if (not intraday and sell_value > 0) else 0.0      # CDSL DP charge on a delivery sell
     parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
+    if dp:
+        parts["dp"] = dp
     out = {k: round(v, 2) for k, v in parts.items()}
     out["total"] = round(sum(parts.values()), 2)
     return out
@@ -685,6 +700,90 @@ def round_trips(state, today):
     return trades, open_qty
 
 
+def closed_trades(state):
+    """Every closed trade in india-broker's log, fills matched oldest lot first per symbol ACROSS days (a swing
+    bought Monday and sold Thursday is one trade). Each: symbol, buy_day, sell_day, net (rupees, charges by the
+    product the entry was logged with)."""
+    recs = (state or {}).get("orders", [])
+    product_of = {}
+    for r in recs:
+        if r.get("status") == "placed" and str(r.get("side", "")).lower() == "buy":
+            product_of.setdefault((str(r.get("symbol", "")).upper(), rec_day(r)), str(r.get("product") or "MIS"))
+    lots, trades = {}, []
+    for r in sorted((r for r in recs if r.get("status") == "filled"), key=lambda r: str(r.get("at") or rec_day(r))):
+        sym, side = str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()
+        qty, px = _f(r.get("qty")) or 0.0, _f(r.get("price"))
+        if not sym or qty <= 0 or px is None:
+            continue
+        book = lots.setdefault(sym, [])
+        if side == "buy":
+            book.append([qty, px, rec_day(r)])
+            continue
+        left = qty
+        while left > 1e-9 and book:
+            take, bpx, bday = min(left, book[0][0]), book[0][1], book[0][2]
+            prod = product_of.get((sym, bday)) or ("CNC" if bday != rec_day(r) else "MIS")
+            ch = charges(take * bpx, take * px, prod, "NSE")["total"]
+            trades.append({"symbol": sym, "buy_day": bday, "sell_day": rec_day(r),
+                           "net": round(take * (px - bpx) - ch, 2)})
+            book[0][0] -= take
+            left -= take
+            if book[0][0] <= 1e-9:
+                book.pop(0)
+    return trades
+
+
+def week_and_drawdown(state, today):
+    """(realized net this ISO week, Monday to today; drawdown from the peak of the cumulative closed P&L)."""
+    trades = closed_trades(state)
+    d = datetime.date.fromisoformat(today)
+    monday = (d - datetime.timedelta(days=d.weekday())).isoformat()
+    week = round(sum(t["net"] for t in trades if monday <= t["sell_day"] <= today), 2)
+    cum = peak = 0.0
+    for t in sorted(trades, key=lambda t: t["sell_day"]):
+        cum += t["net"]
+        peak = max(peak, cum)
+    return week, round(peak - cum, 2)
+
+
+def load_sectors(doc):
+    """trader-in/sectors.json -> {SYMBOL: industry}."""
+    rows = (doc or {}).get("symbols", doc) if isinstance(doc, dict) else {}
+    out = {}
+    for k, v in (rows or {}).items():
+        ind = v.get("industry") if isinstance(v, dict) else v
+        if ind:
+            out[str(k).upper()] = str(ind)
+    return out
+
+
+def open_book(portfolio, prices, sectors, today):
+    """The risk open at the stops of every held position (portfolio.json positions carry the plan's stop once
+    india-broker records the fill). -> {"heat", "rows", "no_stop", "sector_risk", "overdue"}."""
+    rows, no_stop, by_sec, overdue, heat = [], [], {}, [], 0.0
+    for p in (portfolio or {}).get("positions", []) if isinstance(portfolio, dict) else []:
+        sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+        sh = _f(p.get("shares", p.get("qty"))) or 0.0
+        if not sym or sh <= 0:
+            continue
+        cost = sum(_f(l.get("cost")) or 0 for l in p.get("lots", [])) or None
+        px = prices.get(sym) or ((cost / sh) if cost else None)
+        stop = _f(p.get("stop"))
+        risk = round(sh * max(0.0, px - stop), 2) if stop is not None and px else None
+        if risk is None:
+            no_stop.append(sym)
+        else:
+            heat += risk
+            sec = sectors.get(sym)
+            if sec:
+                by_sec[sec] = round(by_sec.get(sec, 0.0) + risk, 2)
+        mh = p.get("max_hold_until")
+        if mh and str(mh) < today:
+            overdue.append("%s (hold ended %s)" % (sym, mh))
+        rows.append({"symbol": sym, "shares": sh, "stop": stop, "risk": risk})
+    return {"heat": round(heat, 2), "rows": rows, "no_stop": no_stop, "sector_risk": by_sec, "overdue": overdue}
+
+
 def losing_streak(trades):
     n = 0
     for t in reversed(trades):
@@ -740,7 +839,7 @@ def kind_guess(order, acct, sym, q):
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
           sec_list=None, prev_close=None, holidays=None, broker_ltp=None, broker_inst=None, broker_day=None,
-          fo=None, cas_flag=None, price_sources=None, events=None, reconcile=None, evidence=None):
+          fo=None, cas_flag=None, price_sources=None, events=None, reconcile=None, evidence=None, sectors=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its IST date is "today"
@@ -755,9 +854,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_sources {SYM: "broker" | "yahoo"} for the prices in prices.json (default yahoo)
     events       [{symbol, date, type}] from trader-in/events.json (results, board_meeting, asm, gsm, fo_ban)
     reconcile    india-broker's trader-in/state/reconcile.json (live entries need one from today, clean)
-    evidence     india-timemachine's trader-in/timemachine.json (the run for this plan)"""
+    evidence     india-timemachine's trader-in/timemachine.json (the run for this plan)
+    sectors      {SYMBOL: industry} from trader-in/sectors.json (swing: the sector-risk limit)"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    base_c = c
+    sw = dict(SWING_DEFAULTS)
+    sw.update(c.get("swing") or {})
+    swing_c = dict(c)
+    for k in SWING_OVERRIDES:
+        if sw.get(k) is not None:
+            swing_c[k] = sw[k]
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     prev_close = {str(k).upper(): float(v) for k, v in (prev_close or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
@@ -789,6 +896,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     streak = losing_streak(trades)
     events = load_events(events)
     win_reasons, win_warns = window_check(now_ist, c, holidays)
+    win_reasons_sw, _ = window_check(now_ist, swing_c, holidays)
+    sectors = {str(k).upper(): v for k, v in (sectors or {}).items()}
+    book = open_book(portfolio, prices, sectors, today)
+    if book["overdue"]:
+        top_warn.append("held past the plan's max hold: %s. The plan says get out." % ", ".join(book["overdue"]))
+    week_net, drawdown = week_and_drawdown(state, today)
+    batch_swing_risk, batch_swing_n, batch_sector = 0.0, 0, {}
     open_day = trading_day(now_ist.date(), dict(NSE_HOLIDAYS, **(holidays or {})))[0]
     hm_now = now_ist.strftime("%H:%M")
     price_sources = {str(k).upper(): v for k, v in (price_sources or {}).items()}
@@ -836,6 +950,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         validity = str(o.get("validity", "DAY")).strip().upper()
         qty_raw = o.get("quantity")
         plan = o.get("plan") if isinstance(o.get("plan"), dict) else {}
+        is_swing = str(plan.get("horizon") or "").lower() == "swing"
+        c = swing_c if is_swing else base_c
         ep = o.get("exit_plan") if isinstance(o.get("exit_plan"), dict) else None
         value = None
         otick = _f(plan.get("tick")) or None      # india-budget records the tick it used (Kite's, or the table's)
@@ -1186,6 +1302,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             sym, what, (" (%s)" % ev["time"]) if ev.get("time") else ""))
                     else:
                         warns.append("%s has %s today: a stop does not protect against a gap" % (sym, what))
+                elif is_swing and ev_day > today and ev["type"] in GAP_EVENT_TYPES:
+                    pass                      # the swing hold-window check below handles it
                 elif ev["type"] in RESULT_TYPES and ev_day > today and product == "CNC":
                     try:
                         days = (datetime.date.fromisoformat(ev_day) - datetime.date.fromisoformat(today)).days
@@ -1194,6 +1312,88 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     if days is not None and days <= int(c.get("event_lookahead_days") or 0):
                         warns.append("%s has %s on %s, inside a CNC hold: the stock can open past your stop"
                                      % (sym, "results" if ev["type"] == "results" else "a board meeting", ev_day))
+            if is_swing and long:
+                hold_end = str(plan.get("max_hold_until") or today)
+                in_hold = [ev for ev in events if ev["symbol"] in (sym, "*") and ev["type"] in GAP_EVENT_TYPES
+                           and today < str(ev.get("date") or "") <= hold_end]
+                in_hold += [ev for ev in (plan.get("events_in_hold") or []) if isinstance(ev, dict)
+                            and str(ev.get("type", "")).lower() in GAP_EVENT_TYPES
+                            and today < str(ev.get("date") or "") <= hold_end
+                            and not any(e2["date"] == ev.get("date") and e2["type"] == ev.get("type") for e2 in
+                                        [e for e in events if e["symbol"] in (sym, "*")])]
+                own = [ev for ev in in_hold if str(ev.get("symbol", sym)).upper() != "*"]
+                market = [ev for ev in in_hold if str(ev.get("symbol", "")).upper() == "*"]
+                what = ", ".join("%s %s" % (str(ev.get("type")).replace("_", " "), ev.get("date")) for ev in own)
+                pct = _f(sw.get("event_hold_risk_pct"))
+                pct = 50.0 if pct is None else pct
+                cap_l = _f(c.get("max_loss_per_trade_inr"))
+                if own and pct <= 0:
+                    later.append("event: %s inside the hold (to %s), and your swing event_hold_risk_pct is 0: no "
+                                 "entry across it" % (what, hold_end))
+                elif own and pct < 100 and cap_l and max_loss is not None and max_loss > cap_l * pct / 100.0 + PAISA:
+                    later.append("event: %s inside the hold (to %s): the max loss %s is over %s%% of your %s per "
+                                 "trade; size it down with india-budget" % (what, hold_end, money(max_loss),
+                                                                            _num(pct), money(cap_l)))
+                elif own:
+                    warns.append("%s inside the hold (to %s): the stock can open past your stop" % (what, hold_end))
+                for ev in market:
+                    warns.append("market-wide %s on %s inside the hold" % (str(ev.get("type")).replace("_", " "),
+                                                                       ev.get("date")))
+                gap_r = _f(plan.get("gap_risk_r"))
+                if gap_r and gap_r > 1 and q and risk_ps:
+                    mg_r = _f(sw.get("max_gap_loss_r"))
+                    if mg_r and gap_r > mg_r + 1e-9:
+                        later.append("gap: a 1-in-20 gap through this stop costs %.2fR, over your max_gap_loss_r %s"
+                                     % (gap_r, _num(mg_r)))
+                    mg = _f(sw.get("max_gap_loss_inr"))
+                    if mg is None and cap_l:
+                        mg = cap_l * float(sw.get("gap_loss_x") or 2.0)
+                    gl = round(q * risk_ps * gap_r, 2)
+                    if mg and gl > mg + PAISA:
+                        later.append("gap: if it opens through the stop by its 1-in-20 gap (%.2fR), %s shares lose "
+                                     "about %s, over your %s gap-loss limit" % (gap_r, _num(q), money(gl), money(mg)))
+                    else:
+                        info.append("gap stress %s (1-in-20 gap through the stop, %.2fR)" % (money(gl), gap_r))
+                if sw.get("require_stop_on_holdings", True) and book["no_stop"]:
+                    later.append("book: %s held with no stop on record; put a live GTT stop on each (india-broker) "
+                                 "before a new swing entry" % ", ".join(book["no_stop"]))
+                maxpos = int(sw.get("max_positions") or 0)
+                others = [r for r in book["rows"] if r["symbol"] != sym]
+                if maxpos and len(others) + batch_swing_n >= maxpos:
+                    later.append("book: %d positions open%s, your swing max_positions is %d"
+                                 % (len(others) + batch_swing_n, (" (%s)" % ", ".join(r["symbol"] for r in others[:6]))
+                                    if others else "", maxpos))
+                budget_v = _f(c.get("budget")) or (acct["cash"] + sum(acct["values"].values()))
+                heat_pct = _f(sw.get("max_portfolio_heat_pct"))
+                if heat_pct and max_loss is not None and budget_v:
+                    cap_h = budget_v * heat_pct / 100.0
+                    used_h = book["heat"] + batch_swing_risk
+                    if used_h + max_loss > cap_h + PAISA:
+                        later.append("heat: %s already at risk at the stops of open positions plus %s for this one = "
+                                     "%s, over your %s%% (%s) portfolio heat limit"
+                                     % (money(used_h), money(max_loss), money(used_h + max_loss), _num(heat_pct),
+                                        money(cap_h)))
+                    else:
+                        info.append("portfolio heat after this: %s of %s" % (money(used_h + max_loss), money(cap_h)))
+                sec_pct, sec = _f(sw.get("max_sector_risk_pct")), sectors.get(sym)
+                if sec_pct and sec and max_loss is not None and budget_v:
+                    cap_s = budget_v * sec_pct / 100.0
+                    used_s = book["sector_risk"].get(sec, 0.0) + batch_sector.get(sec, 0.0)
+                    if used_s + max_loss > cap_s + PAISA:
+                        later.append("sector: %s already at risk in %s plus %s = %s, over your %s%% (%s) sector limit"
+                                     % (money(used_s), sec, money(max_loss), money(used_s + max_loss), _num(sec_pct),
+                                        money(cap_s)))
+            if long:
+                wk = _f(c.get("max_weekly_loss_inr"))
+                if wk and week_net <= -wk + PAISA:
+                    later.append("week: you have lost %s this week on closed trades, your weekly loss limit is %s"
+                                 % (money(-week_net), money(wk)))
+                dd = _f(c.get("max_drawdown_pct"))
+                bud = _f(c.get("budget"))
+                if dd and bud and drawdown >= bud * dd / 100.0 - PAISA:
+                    later.append("drawdown: closed trades are %s below their peak, %s%% of the %s budget (your "
+                                 "max_drawdown_pct is %s): stop and review before a new entry"
+                                 % (money(drawdown), _num(round(100.0 * drawdown / bud, 1)), money(bud), _num(dd)))
             if long and plan:
                 ev_r, ev_why = evidence_for(evidence, plan, sym)
                 floor = _f(c.get("min_evidence_r")) or 0.0
@@ -1209,7 +1409,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if cap_t and len(entries_today) + batch_entries >= cap_t:
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
-            later.extend(win_reasons)
+            later.extend(win_reasons_sw if is_swing else win_reasons)
             if stop and ref and risk_ps:
                 info.append("entry %s (%s), stop %s, target %s: risk %s a share"
                             % (_p(ref), REF_WORDS.get(ref_from, ref_from) + (
@@ -1256,6 +1456,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if kind == "entry" and side in ("buy", "sell"):
                 batch_entries += 1
                 batch_loss += max_loss or 0.0
+                if is_swing:
+                    batch_swing_n += 1
+                    batch_swing_risk += max_loss or 0.0
+                    if sectors.get(sym):
+                        batch_sector[sectors[sym]] = batch_sector.get(sectors[sym], 0.0) + (max_loss or 0.0)
             if value is not None and q is not None:
                 if side == "buy":
                     acct["cash"] -= value
@@ -1276,12 +1481,14 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "charges": ch["total"] if ch else None, "max_loss": max_loss,
             "reward_risk": rr, "upper_circuit": upper, "lower_circuit": lower, "series": series or None,
             "cas": cas, "square_off": rules["square_off"], "session_close": rules["close"],
+            "horizon": "swing" if is_swing else "intraday",
             "price_source": (live_src if ref_from == "price" else ref_from),
             "circuit_source": circuit_src,
             "fingerprint": fingerprint(o), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
+    c = base_c
     return {
         "date": today,
         "now_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
@@ -1295,6 +1502,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
                   "loss_at_risk": round(loss_today, 2), "realized": realized, "closed_trades": len(trades),
                   "open_risk": round(open_risk, 2), "losing_streak": streak},
+        "book": {"heat": book["heat"], "positions": len(book["rows"]), "no_stop": book["no_stop"],
+                 "sector_risk": book["sector_risk"], "overdue": book["overdue"],
+                 "week_realized": week_net, "drawdown": drawdown},
     }
 
 
@@ -1381,6 +1591,8 @@ def main(argv=None):
                     help="india-timemachine's run (run --write) for the evidence check")
     ap.add_argument("--out", default="trader-in/state/risk.json", help="where the verdicts are recorded")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
+    ap.add_argument("--sectors", default="trader-in/sectors.json",
+                    help="symbol -> industry (india-scanner writes it), for the swing sector-risk limit")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -1419,7 +1631,8 @@ def main(argv=None):
                     broker_ltp=broker, broker_inst=binst, broker_day=bday, fo=fo, cas_flag=a.cas, price_sources=srcs,
                     events=read_json(a.events, "events", required=False),
                     reconcile=read_json(a.reconcile, "broker reconcile", required=False),
-                    evidence=read_json(a.evidence, "time machine run", required=False))
+                    evidence=read_json(a.evidence, "time machine run", required=False),
+                    sectors=load_sectors(read_json(a.sectors, "sectors", required=False)))
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

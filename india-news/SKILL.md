@@ -5,7 +5,7 @@ description: >-
   graded HIGH/MEDIUM/LOW (results, ratings, deals, management, SEBI orders),
   India headlines, the move against each stock's usual day, upcoming results and
   ex-dates against your plan, F&O ban, ASM/GSM and block deals, and a pre-market
-  briefing. Only what is new, in IST. Use when the user says "any news on
+  briefing. Only what is new, in IST. Swing: catalyst tags (order wins, USFDA) graded by size, peer read-across, the market calendar. Use when the user says "any news on
   RELIANCE", "why is HDFC Bank falling", "news on my watchlist", "morning
   briefing", "pre-market news", "did anything break", "any board meeting", "when
   are the results", "is it in the F&O ban", "any block deal", or after
@@ -191,6 +191,35 @@ and is under a news-driven cloud (internal probe reports); Reliance is moving
 with the Jio IPO." With the upcoming block, add what UPCOMING shows (for
 example a results board meeting 2 sessions away) or, when it is empty, "no
 board meeting or ex-date on NSE's calendar in the next 30 days".
+
+## Swing: catalysts, read-across and the calendar
+
+- **Catalyst tags.** Filings that start a multi-day move are tagged and graded: `order win` (a LoA,
+  an order or a contract), `business update`, `usfda`, `capex` (commissioning, new capacity),
+  `price hike` and `approval`.
+  - An order win is graded against the company's trailing revenue in india-analyst's
+    `trader-in/metrics.json`: HIGH at 5 % or more, MEDIUM at 1 to 5 %, LOW under 1 %.
+  - A USFDA item is graded by its direction. A warning letter, an import alert, OAI or observations
+    is HIGH (NEGATIVE). A clean EIR, NAI / VAI or an approval is MEDIUM (POSITIVE).
+- **Also touches.** A HIGH or MEDIUM company item lists its same-industry peers from
+  `trader-in/sectors.json`. A macro headline names the sectors it moves: crude, rates, the rupee,
+  tariffs, the monsoon, USFDA.
+- **Sectors.** The `--briefing` adds the NSE sectoral indices, best to worst.
+- **`--market-calendar`** lists the market-wide dates ahead and adds them to `trader-in/events.json`
+  as `symbol "*"` rows, which india-exit, india-risk and india-alerts read:
+  - the NSE monthly F&O expiry: the last Tuesday, a day earlier on a holiday;
+  - the India CPI print: the 12th;
+  - the Union Budget: 1 February;
+  - your file of RBI MPC and FOMC dates (`--calendar FILE`). Those schedules are not built in, so
+    keep the published dates in that file.
+- **Session counts** skip the NSE holidays in `trader-in/holidays.json`.
+- **`--followup`** remembers every HIGH and MEDIUM item with the price when it came out, and shows
+  how each has moved since (30 days). india-scanner's overlay reads the same list.
+
+```
+python3 news.py --market-calendar --calendar trader-in/macro-dates.json
+python3 news.py --symbols KEC SUNPHARMA --followup
+```
 
 ## What it never does
 

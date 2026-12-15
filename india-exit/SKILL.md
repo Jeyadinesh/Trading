@@ -9,10 +9,10 @@ description: >-
   trade management: breakeven move, partial exit, near-stop warning and time stop. Counts slippage
   and carries the max entry. Flat by 15:00 IST for F&O (closing auction) stocks, 15:10 for the rest.
   Uses the broker's tick and circuit limits when a broker MCP such as Kite is connected. Writes
-  trader-in/plan.json. Long side only. Use when the user says "set my stop and target", "plan the
+  trader-in/plan.json. Long side only. Swing: CNC plans on daily bars. Use when the user says "set my stop and target", "plan the
   exit", "where's my stop", "stop loss", "what's my R", "breakeven", "risk reward", or after
   /india-entry triggers.
-argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
+argument-hint: "[--horizon swing] [--stop or-mid|or-low|price:X|pct:X|atr:K|atr-d:K] [--target 2R|1R|price:X|structure]"
 ---
 
 # india-exit
@@ -247,6 +247,44 @@ R is ₹12.40; the 2R target is ₹1,252.50. With a same-day
 - Long side only: this pack plans longs only.
 - Intraday gains are speculative business income in India; that is for the
   user's tax filing, not this tool. Not tax advice.
+
+## Swing plans (CNC, held for days)
+
+`--horizon swing`, or an entry.json from `india-entry daily`, plans a delivery (CNC) trade on daily
+bars.
+
+**Stops**
+- `--stop atr-d:K`: K daily ATRs under the entry.
+- `--stop swing-low:N`: under the lowest low of N sessions.
+- `--stop ma:N`: under the N-day average.
+- A price, or the scanner's `stop_level`.
+- `--stop-basis close` judges the stop on the daily close only.
+
+**Targets**
+- `--target structure`: one tick under the next pivot high, or the 52-week high.
+- Or an R multiple or a price.
+
+**The plan carries**
+- `max_hold_until`: `--max-days`, default 10 sessions, counted on the NSE calendar.
+- `valid_until`: `--valid-for`.
+- `gap_risk`: the stock's 1-in-20 down gap over 250 sessions, expressed as the R you lose at the stop.
+- The daily ATR.
+- The resistance overhead.
+- `events_in_hold`: rows from `trader-in/events.json` between today and the last day, the
+  market-wide `"*"` rows included.
+
+**Management**
+- `--time-stop 7s@1R`: out if the trade is not up 1R by the 7th session.
+- `--trail close-below:ma20`: out on a close under the 20-day average.
+- `--trail chandelier:3`: 3 ATRs under the high since the entry.
+- A trail level above the entry is reported as not a stop yet.
+
+**Defaults** come from the config's `swing` section. An intraday plan refuses swing stops,
+`--target structure` and `--trail`.
+
+```
+python3 exit.py plan --horizon swing --stop atr-d:2 --target structure --time-stop 7s@1R --trail close-below:ma20 --write
+```
 
 ## What it never does
 

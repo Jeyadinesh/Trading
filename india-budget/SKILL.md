@@ -10,7 +10,7 @@ description: >-
   trader-in/orders.json: the entry in the exact shape of Zerodha Kite's
   place_order plus an exit plan (SL-M stop and LIMIT target for MIS, a
   two-leg GTT for CNC). A stop too far away for your max loss is a plain
-  refusal, not a smaller order. Nothing is placed. Use when the user says
+  refusal, not a smaller order. Nothing is placed. Swing (CNC): gap, event, heat and sector limits. Use when the user says
   "how many shares", "size this trade", "how much should I buy", "I have
   ₹50,000", "I only want to risk ₹500 a trade", "set my rules", "keep 10% in
   cash", or after /india-exit writes a plan.
@@ -264,6 +264,30 @@ a separate config (`--config`) for a long-term split.
 - Free Yahoo prices are unofficial and can lag. The exchange's price is the one that fills.
 - Tax, in one line: intraday profit is speculative business income; delivery held under 12 months
   is short-term capital gain at 20%. Not tax advice: ask a CA.
+
+## Swing sizing (CNC)
+
+A swing plan (`horizon: "swing"` from india-exit) is always CNC.
+
+**Limits** come from the config's `swing` section, which overrides `max_loss_per_trade_inr`,
+`max_position_pct`, `max_order_inr`, `min_reward_risk` and `slippage_bps`. On top of the day-trade
+limits it adds:
+- **gap**: the loss if the stock opens through the stop by its 1-in-20 gap. It must fit
+  `max_gap_loss_inr`, by default `gap_loss_x` (2) times the max loss.
+- **event in hold**: results, an ex-date, a lock-in expiry, a pledge invocation or a macro date in
+  the hold cuts the max loss to `event_hold_risk_pct` (50 %). 0 refuses the trade.
+- **book left**: the open risk at the stops of every holding (the heat) must stay under
+  `max_portfolio_heat_pct`.
+- **sector left**: risk in one industry (`trader-in/sectors.json`) must stay under
+  `max_sector_risk_pct`.
+- **positions**: no more than `max_positions` holdings at once.
+
+**Dates.** A plan made the day before is accepted until its `valid_until`.
+
+**Charges.** They include the DP charge, ₹15.93 (`dp_charge_inr`) on the delivery sell.
+
+**The GTT stop leg.** Its LIMIT sits far enough under the trigger to cover the stock's 1-in-20 down
+gap, at least 1 % and at most 8 %. `gtt_stop_limit_pct` fixes it.
 
 ## What it never does
 

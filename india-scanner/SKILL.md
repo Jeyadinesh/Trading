@@ -9,10 +9,10 @@ description: >-
   on 5-minute bars, grading each break (range width, gap, close in bar, WEAK) with an optional rank
   by quality. Marks stocks near their upper circuit and writes trader-in/watchlist.json with the
   setup and level for india-entry. Free Yahoo data, confirmed with a broker MCP's live price when
-  one is connected. Use when the user says "scan the market", "find me setups", "what is breaking
+  one is connected. Swing scan on a year of bars. Use when the user says "scan the market", "find me setups", "what is breaking
   out", "ORB scan", "scan the Nifty 50", "oversold stocks", "pre-market scan", "build my watchlist",
   or at the start of a trading day.
-argument-hint: "[universe | daily | orb] [--index nifty50|nifty500] [--at HH:MM]"
+argument-hint: "[universe | daily | swing | orb] [--index nifty50|nifty500] [--at HH:MM]"
 ---
 
 # india-scanner
@@ -289,6 +289,39 @@ BAJFINANCE and M&M a reclaim of the 20-day average, and MAXHEALTH oversold
 - Never print a P&L, a return or a profit figure.
 - Say when a hit is trade-to-trade (no intraday) or near its upper circuit.
 - A hit is stale once the price has moved on. Re-run before acting on it.
+
+## Swing scan (a year of daily bars)
+
+`scan.py swing` looks for multi-day setups, not intraday ones. It fetches a year of daily closes for
+the universe (spark), then full OHLCV charts for the most traded names (`--max-confirm`, default 150),
+plus NIFTY and the NSE sectoral indices.
+
+| Setup | Rule |
+|---|---|
+| `breakout_52w` | a fresh close over the 52-week high, on 1.5x the 20-day volume |
+| `pullback_ma` | uptrend (close > 50-day > 200-day, the 50-day rising); the day's low reaches a rising 20-day average |
+| `tight_base` | uptrend, a 10-day range under 6 %, within 5 % of the 52-week high |
+| `higher_low` | uptrend, the last pivot low above the one before, a close over the 5-day high |
+| `oversold_bounce_trend` | RSI back from under 30, only above the 200-day average |
+
+Each hit carries `horizon: "swing"`, the daily ATR, a `level` for india-entry and a `stop_level` for
+india-exit, its distance from the 52-week high, its relative strength (`rs_pct`, the 6-month return
+as a percentile of everything scanned) and its sector rank. `--rank rs` orders hits by relative
+strength. The header gives the regime (NIFTY against its 50 and 200-day averages), breadth (the
+share of names over their 50-day average) and the sectoral indices ranked by their 1-month return.
+
+`scan.py universe --index nifty500` also writes `trader-in/sectors.json` from the Industry column of
+NSE's list: each symbol's industry and the sectoral index that tracks it. india-budget and india-risk
+use it for sector limits, india-news for read-across.
+
+The catalyst overlay puts these next to each hit: india-news catalysts (`trader-in/state/news.json`),
+india-insiders signals (`trader-in/insider-signals.json`), and results, ex-dates and ASM / GSM rows
+from `trader-in/events.json`. An ASM / GSM row is shown as a RED FLAG.
+
+```
+python3 scan.py universe --index nifty500
+python3 scan.py swing --rank rs
+```
 
 ## What it never does
 

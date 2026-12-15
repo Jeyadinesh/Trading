@@ -58,6 +58,7 @@ IST dates; --now "2026-10-19 09:50" pins the clock.
 
 import argparse
 import datetime
+import gzip
 import hashlib
 import json
 import math
@@ -79,6 +80,7 @@ GTT_CALL_FIELDS = ("exchange", "tradingsymbol", "last_price", "transaction_type"
 INT_FIELDS = ("quantity", "validity_ttl", "disclosed_quantity", "iceberg_legs", "iceberg_quantity",
               "upper_quantity", "lower_quantity")
 VALIDITY_WORDS = {"DAY": "good for today", "IOC": "immediate or cancel", "TTL": "for a few minutes"}
+DP_CHARGE = 15.93          # CDSL DP charge per scrip per delivery-sell day (Zerodha Rs 13.50 + 18 % GST)
 YES_WORDS = ("yes", "y")
 BATCH_WORDS = {"all", "every", "everything", "rest", "remaining", "them", "both", "batch", "each"}
 DOUBT_WORDS = {"no", "not", "dont", "don't", "wait", "cancel", "stop", "but", "maybe", "later",
@@ -693,9 +695,15 @@ def ticket_json(order, idx, cfg, risk, state, today, kite=None):
 
 # ---------------------------------------------------------------- fills -> portfolio
 
-def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NSE", product=None):
+POSITION_PLAN_KEYS = ("stop", "target", "horizon", "max_hold_until", "valid_until", "setup", "catalyst", "manage",
+                      "stop_basis", "gap_loss_inr")
+
+
+def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NSE", product=None, plan=None):
     """Record a filled order in trader-in/portfolio.json: cash and shares, with a cost-basis lot per buy
-    (oldest lots are relieved first on a sell). Whole shares only."""
+    (oldest lots are relieved first on a sell). Whole shares only. plan: the order's plan (india-budget):
+    its stop, target, horizon and hold limit are kept on the position, so india-risk and india-budget can
+    measure the risk still open at the stops of positions held for days."""
     pf = read_json(portfolio_path, "portfolio", required=False)
     if pf is None:
         budget = cfg.get("budget")
@@ -719,6 +727,11 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NS
             pf["positions"].append(pos)
         lots = pos.setdefault("lots", [])
         lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost})
+        if isinstance(plan, dict):
+            for k in POSITION_PLAN_KEYS:
+                if plan.get(k) is not None:
+                    pos[k] = plan[k]
+            pos.setdefault("entry_date", date)
         pos["shares"] = int(pos.get("shares", 0)) + qty
         pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
     else:
@@ -814,7 +827,8 @@ def _record(order, a, now, today, rv, cfg, status, extra=None):
            "plain": plain(order), "status": status, "paper": bool(cfg.get("paper", True)),
            "broker": cfg.get("broker", "zerodha")}
     pl = order.get("plan") if isinstance(order.get("plan"), dict) else {}
-    for k, v in (("plan_entry", _f(pl.get("entry"))), ("target", legs(order)[2]), ("setup", pl.get("setup"))):
+    for k, v in (("plan_entry", _f(pl.get("entry"))), ("target", legs(order)[2]), ("setup", pl.get("setup")),
+                 ("horizon", pl.get("horizon")), ("catalyst", pl.get("catalyst"))):
         if v is not None:
             rec[k] = v
     rec.update(extra or {})
@@ -856,7 +870,8 @@ def cmd_approve(a):
         write_json(a.state, state)
         side = str(order.get("transaction_type", "")).lower()
         apply_fill(a.portfolio, cfg, order["tradingsymbol"], side, order["quantity"], price, today,
-                   order.get("exchange", "NSE"), order.get("product"))
+                   order.get("exchange", "NSE"), order.get("product"),
+                   order.get("plan") if side == "buy" else None)
         log_fill(a.state, now, today, order["tradingsymbol"], side, order["quantity"], price, paper=True)
         print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
         print("PAPER: simulated fill, %s %s %s at %s (%s), recorded in %s. Nothing was sent to Zerodha."
@@ -919,7 +934,7 @@ def cmd_result(a):
     new = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
            "side": rec["side"], "plain": rec["plain"], "status": a.status}
     for k in ("exchange", "qty", "product", "kind", "max_loss", "stop", "paper", "broker", "plan_entry", "target",
-              "setup"):
+              "setup", "horizon", "catalyst"):
         if rec.get(k) is not None:
             new[k] = rec[k]
     if a.broker_id:
@@ -931,7 +946,8 @@ def cmd_result(a):
     print("Recorded order %d as %s." % (a.index, a.status))
     if a.status == "placed" and a.filled_qty and a.filled_price:
         apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today,
-                   rec.get("exchange", "NSE"), rec.get("product"))
+                   rec.get("exchange", "NSE"), rec.get("product"),
+                   order.get("plan") if rec["side"] == "buy" else None)
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
         print("Added the fill to %s." % a.portfolio)
         if rec.get("kind") == "entry":
@@ -1099,11 +1115,97 @@ def pack_holdings(portfolio):
     return out
 
 
-def reconcile(positions, orders, portfolio=None):
+def kite_holdings(doc):
+    """{(SYMBOL, "CNC"): quantity} from get_holdings: delivery shares bought on earlier days (settled quantity
+    plus t1_quantity, bought yesterday and not yet settled)."""
+    out = {}
+    for r in _unwrap(doc):
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("tradingsymbol", "")).upper()
+        q = (_f(r.get("quantity")) or 0.0) + (_f(r.get("t1_quantity")) or 0.0)
+        if sym and q > 1e-9:
+            out[(sym, "CNC")] = out.get((sym, "CNC"), 0.0) + q
+    return out
+
+
+def kite_gtts(doc):
+    """get_gtts -> [{"id", "status", "symbol", "triggers" (sorted), "qty", "last_price", "orders"}]."""
+    out = []
+    for r in _unwrap(doc):
+        if not isinstance(r, dict):
+            continue
+        cond = r.get("condition") or {}
+        ords = r.get("orders") or []
+        trig = sorted(_f(x) for x in (cond.get("trigger_values") or []) if _f(x) is not None)
+        out.append({"id": r.get("id"), "status": str(r.get("status", "")).lower(),
+                    "symbol": str(cond.get("tradingsymbol") or "").upper(), "exchange": cond.get("exchange") or "NSE",
+                    "triggers": trig, "last_price": _f(cond.get("last_price")),
+                    "qty": _f((ords[0] if ords else {}).get("quantity")) or 0.0, "orders": ords,
+                    "type": r.get("type")})
+    return out
+
+
+def gtt_checks(gtts, portfolio, open_orders, ltp=None):
+    """Swing (CNC) protection: every CNC holding the pack keeps needs an ACTIVE GTT whose quantity covers it and
+    whose stop is not under the plan's stop. A GTT that has TRIGGERED but whose LIMIT sell is still open above
+    the market price did not fill (a gap through the stop and the 1 % limit): the shares are unprotected.
+    -> (problems, cancel calls)."""
+    ltp = ltp or {}
+    problems, cancel = [], []
+    by_sym = {}
+    for g in gtts:
+        by_sym.setdefault(g["symbol"], []).append(g)
+    open_sells = {}
+    for o in open_orders:
+        if str(o.get("transaction_type", "")).upper() == "SELL" and str(o.get("product", "")).upper() == "CNC":
+            open_sells.setdefault(str(o.get("tradingsymbol", "")).upper(), []).append(o)
+    for p in (portfolio or {}).get("positions", []):
+        sym = str(p.get("ticker") or p.get("symbol") or "").upper()
+        sh = _f(p.get("shares")) or 0.0
+        if str(p.get("product") or "").upper() != "CNC" or sh <= 0:
+            continue
+        mine = by_sym.get(sym, [])
+        active = [g for g in mine if g["status"] == "active"]
+        trig = [g for g in mine if g["status"] == "triggered"]
+        for g in trig:
+            for o in open_sells.get(sym, []):
+                px, lp = _f(o.get("price")), ltp.get(sym) or g.get("last_price")
+                if px and lp and px > lp + 0.005:
+                    why = ("GAP: the GTT stop on %s triggered, but its LIMIT sell at %s is above the market %s, so it "
+                           "has not filled: the %s shares are unprotected. Cancel the stale order, then sell: "
+                           "ticket.py flatten --symbol %s --qty %s --product CNC (india-risk, then your yes)"
+                           % (sym, _p(px), _p(lp), _n(sh), sym, _n(sh)))
+                    problems.append(why)
+                    cancel.append(("cancel_order", {"variety": o.get("variety") or "regular",
+                                                    "order_id": str(o.get("order_id", ""))}, why))
+                elif px and not lp:
+                    problems.append("%s: the GTT stop triggered and a LIMIT sell at %s is still open; check get_ltp: "
+                                    "if the price is under it, it will not fill" % (sym, _p(px)))
+        if not active and not trig:
+            problems.append("no stop: %s %s CNC shares have no active GTT at Kite. Place the two-leg GTT (ticket.py "
+                            "exits) or sell" % (_n(sh), sym))
+            continue
+        for g in active:
+            if g["qty"] + 1e-9 < sh:
+                problems.append("%s: the GTT (id %s) covers %s of the %s shares held" % (sym, g["id"], _n(g["qty"]),
+                                                                                      _n(sh)))
+            stop = _f(p.get("stop"))
+            if stop and g["triggers"] and g["triggers"][0] < stop - 0.005:
+                problems.append("%s: the GTT stop %s is under the plan's stop %s; move it up (ticket.py trail)"
+                                % (sym, _p(g["triggers"][0]), _p(stop)))
+    return problems, cancel
+
+
+def reconcile(positions, orders, portfolio=None, holdings=None, gtts=None, ltp=None):
     """-> {"problems": [...], "cancel": [(tool, args, why)], "positions": {...}}. A working SELL order bigger
     than what is held in that stock and product is an orphan: when it triggers it sells shares you do not have
-    and opens a short (MIS allows it). A position the pack's portfolio does not match is a problem too."""
+    and opens a short (MIS allows it). A position the pack's portfolio does not match is a problem too.
+    holdings: get_holdings (CNC shares from earlier days); gtts: get_gtts (swing stops, see gtt_checks)."""
     held = kite_positions(positions)
+    if holdings is not None:
+        for k, v in kite_holdings(holdings).items():
+            held[k] = held.get(k, 0.0) + v
     problems, cancel = [], []
     for o in kite_open_orders(orders):
         if str(o.get("transaction_type", "")).upper() != "SELL":
@@ -1125,8 +1227,16 @@ def reconcile(positions, orders, portfolio=None):
         for key in sorted(set(held) | set(mine)):
             k, m = held.get(key, 0.0), mine.get(key, 0.0)
             if abs(k - m) > 1e-9:
+                if key[1] == "CNC" and holdings is None and m > k:
+                    problems.append("position: the pack holds %s %s CNC; Kite's positions show %s. Shares bought on "
+                                    "earlier days are in get_holdings: pass --holdings" % (_n(m), key[0], _n(k)))
+                    continue
                 problems.append("position: Kite holds %s %s %s, the pack's portfolio says %s. Record the fill "
                                 "(ticket.py fill) or check get_trades" % (_n(k), key[0], key[1], _n(m)))
+    if gtts is not None:
+        gp, gc = gtt_checks(kite_gtts(gtts), portfolio, kite_open_orders(orders), ltp)
+        problems.extend(gp)
+        cancel.extend(gc)
     return {"problems": problems, "cancel": cancel,
             "positions": {"%s:%s" % k: v for k, v in sorted(held.items())}}
 
@@ -1136,12 +1246,21 @@ def cmd_reconcile(a):
     pos = read_json(a.positions, "get_positions answer (save Kite's get_positions verbatim)")
     ords = read_json(a.kite_orders, "get_orders answer", required=False) if a.kite_orders else None
     pf = read_json(a.portfolio, "portfolio", required=False)
-    res = reconcile(pos, ords or [], pf)
+    hold = read_json(a.holdings, "get_holdings answer", required=False) if getattr(a, "holdings", None) else None
+    gtts = read_json(a.gtts, "get_gtts answer", required=False) if getattr(a, "gtts", None) else None
+    ltp = {}
+    if getattr(a, "kite_ltp", None):
+        ltp = {k.split(":", 1)[-1]: v["price"] for k, v in load_kite_ltp(read_json(a.kite_ltp, "get_ltp answer")).items()}
+    res = reconcile(pos, ords or [], pf, hold, gtts, ltp)
+    swing_held = any(str(p.get("product") or "").upper() == "CNC" for p in (pf or {}).get("positions", []))
     doc = {"date": today, "at": ist_iso(now), "problems": res["problems"], "positions": res["positions"],
            "cancel": [args for _, args, _ in res["cancel"]], "orders_checked": ords is not None}
     if ords is None:
         doc["problems"] = res["problems"] + ["orders: no get_orders answer given, so open exit legs were not "
                                              "checked (pass --kite-orders)"]
+    if swing_held and gtts is None:
+        doc["problems"] = doc["problems"] + ["gtt: CNC shares are held but no get_gtts answer was given, so their "
+                                             "stops were not checked (pass --gtts)"]
     write_json(a.out, doc)
     if not doc["problems"]:
         print("Reconciled at %s IST: Kite's positions match the pack, no exit leg is left on a flat position." %
@@ -1152,6 +1271,128 @@ def cmd_reconcile(a):
         print("  %s with exactly: %s   (Needs approval: Allow once)" % (tool, json.dumps(args)))
     print("Wrote %s. india-risk reads it: a LIVE entry needs a clean one from the last 30 minutes." % a.out)
     return 0 if not doc["problems"] else 1
+
+
+def trail_level(rule, pos, daily_rows, tick=None):
+    """The new stop for a trail rule: breakeven (the entry), maN (the N-day average of closes) or
+    chandelier:K (K x daily ATR(14) under the highest high since the entry)."""
+    entry_px = None
+    lots = pos.get("lots") or []
+    if lots and pos.get("shares"):
+        entry_px = sum(_f(l.get("cost")) or 0 for l in lots) / float(pos["shares"])
+    r = str(rule).strip().lower()
+    if r == "breakeven":
+        if entry_px is None:
+            raise TicketError("no cost basis for %s to move the stop to" % pos.get("ticker"))
+        return round_to_tick(entry_px, "down"), "breakeven (the average cost %s)" % _p(entry_px)
+    m = re.match(r"^ma(\d+)$", r)
+    if m:
+        n = int(m.group(1))
+        closes = [b["c"] for b in daily_rows][-n:]
+        if len(closes) < n:
+            raise TicketError("the %d-day average needs %d daily closes (pass --daily); found %d" % (n, n, len(closes)))
+        v = sum(closes) / n
+        return round_to_tick(v, "down"), "the %d-day average %s" % (n, _p(v))
+    m = re.match(r"^chandelier:([\d.]+)$", r)
+    if m:
+        k = float(m.group(1))
+        since = str(pos.get("entry_date") or (lots[0].get("date") if lots else ""))
+        rows = [b for b in daily_rows if str(b["d"]) >= since] or daily_rows
+        if len(daily_rows) < 15:
+            raise TicketError("a chandelier trail needs 15 daily bars (pass --daily)")
+        trs = [max(b["h"] - b["l"], abs(b["h"] - p_["c"]), abs(b["l"] - p_["c"])) for p_, b in zip(daily_rows, daily_rows[1:])]
+        atr = sum(trs[-14:]) / 14.0
+        hh = max(b["h"] for b in rows)
+        return round_to_tick(hh - k * atr, "down"), "%s x ATR %s under the high %s since the entry" % (_n(k), _p(atr), _p(hh))
+    raise TicketError("--to is breakeven, ma10 / ma20 / ma50, or chandelier:3 (or give --new-stop)")
+
+
+def plan_trail_rule(pos):
+    """The position's own trail from its plan (india-exit manage.trail): maN or chandelier:K; else breakeven."""
+    tr = (pos.get("manage") or {}).get("trail") if isinstance(pos.get("manage"), dict) else None
+    if isinstance(tr, dict):
+        if tr.get("kind") == "close_below_ma" and tr.get("n"):
+            return "ma%d" % int(tr["n"])
+        if tr.get("kind") == "chandelier" and tr.get("k"):
+            return "chandelier:%s" % _n(tr["k"])
+    return "breakeven"
+
+
+def cmd_trail(a):
+    """Move a CNC position's GTT stop UP (breakeven, a moving average, a chandelier, or a price). Never down.
+    Prints the exact modify_gtt_order call; nothing moves without the user's yes and Claude's Allow once card."""
+    cfg = read_json(a.config, "config", required=False) or {}
+    now, today = _clock(a)
+    sym = str(a.symbol).upper()
+    pf = read_json(a.portfolio, "portfolio")
+    pos = next((p for p in pf.get("positions", []) if str(p.get("ticker", "")).upper() == sym), None)
+    if not pos:
+        raise TicketError("%s is not in %s" % (sym, a.portfolio))
+    old = _f(pos.get("stop"))
+    if a.applied:
+        new = _f(a.new_stop)
+        if new is None:
+            raise TicketError("--applied needs --new-stop P: the stop Kite accepted")
+        pos["stop"] = new
+        write_json(a.portfolio, pf)
+        st = load_state(a.state)
+        st.setdefault("orders", []).append({"at": ist_iso(now), "date": today, "symbol": sym, "status": "trailed",
+                                            "from": old, "to": new, "plain": "stop %s -> %s" % (_p(old or 0), _p(new))})
+        write_json(a.state, st)
+        print("Recorded: the %s stop is now %s (was %s) in %s." % (sym, _p(new), _p(old or 0), a.portfolio))
+        return 0
+    if a.new_stop is not None:
+        new, how = round_to_tick(float(a.new_stop), "down"), "your price"
+    else:
+        rows = load_daily_bundle(a.daily).get(sym, []) if a.daily else []
+        new, how = trail_level(a.to or plan_trail_rule(pos), pos, rows)
+    if old is not None and new <= old + 0.005:
+        print("No move: the new level %s (%s) is not above the current stop %s. A stop only ever moves up."
+              % (_p(new), how, _p(old)))
+        return 1
+    g = None
+    if a.gtts:
+        act = [x for x in kite_gtts(read_json(a.gtts, "get_gtts answer")) if x["symbol"] == sym and x["status"] == "active"]
+        g = act[0] if act else None
+        if not act and not cfg.get("paper", True):
+            raise TicketError("no ACTIVE GTT for %s in %s: there is no stop at Kite to move. Run reconcile" % (sym, a.gtts))
+    lp = _f(a.price) or (g or {}).get("last_price")
+    if lp is not None and new >= lp - 0.005:
+        raise TicketError("the new stop %s is at or above the last price %s: it would trigger at once. Sell instead "
+                          "(ticket.py flatten)" % (_p(new), _p(lp)))
+    target = (g["triggers"][-1] if g and len(g["triggers"]) > 1 else None) or _f(pos.get("target"))
+    qty = int(_f(pos.get("shares")) or 0)
+    lower_limit = round_to_tick(new * 0.99, "down")
+    call = {"trigger_id": (g or {}).get("id"), "exchange": pos.get("exchange") or "NSE", "tradingsymbol": sym,
+            "last_price": lp, "transaction_type": "SELL", "product": "CNC", "trigger_type": "two-leg",
+            "upper_trigger_value": target, "upper_quantity": qty, "upper_limit_price": target,
+            "lower_trigger_value": new, "lower_quantity": qty, "lower_limit_price": lower_limit}
+    plain_t = "move the %s stop from %s to %s (%s), %d shares" % (sym, _p(old or 0), _p(new), how, qty)
+    if not a.reply:
+        print("TRAIL ticket (%s): %s." % ("PAPER" if cfg.get("paper", True) else "LIVE, real money", plain_t))
+        print("Kite MCP modify_gtt_order with exactly:")
+        print(json.dumps({k: v for k, v in call.items() if v is not None}, indent=2))
+        print('Ask: "Move the %s stop to %s? Reply yes or no." Then: ticket.py trail --symbol %s --new-stop %s '
+              '--reply "<their words>"' % (sym, _p(new), sym, _p(new)))
+        return 0
+    words = re.findall(r"[a-z']+", a.reply.lower())
+    if not words or words[0] not in YES_WORDS or (DOUBT_WORDS - {"stop"}) & set(words[1:]) or BATCH_WORDS & set(words):
+        print("Not recorded: only an explicit yes for this one move counts. Ask again.")
+        return 1
+    if cfg.get("paper", True):
+        pos["stop"] = new
+        write_json(a.portfolio, pf)
+        st = load_state(a.state)
+        st.setdefault("orders", []).append({"at": ist_iso(now), "date": today, "symbol": sym, "status": "trailed",
+                                            "from": old, "to": new, "reply": a.reply, "paper_fill": True,
+                                            "plain": plain_t})
+        write_json(a.state, st)
+        print("PAPER: %s. Recorded in %s; nothing was sent to Zerodha." % (plain_t[0].upper() + plain_t[1:], a.portfolio))
+        return 0
+    print("Recorded your yes: %s. Now call Kite MCP modify_gtt_order with exactly:" % plain_t)
+    print(json.dumps({k: v for k, v in call.items() if v is not None}, indent=2))
+    print("After Allow once and Kite's OK: ticket.py trail --symbol %s --applied --new-stop %s" % (sym, _p(new)))
+    return 0
 
 
 def cmd_panic(a):
@@ -1217,12 +1458,29 @@ def _charges(buy_value, sell_value, product="MIS", exchange="NSE"):
     sebi = turnover * 10.0 / 1e7
     stamp = (0.00003 if intraday else 0.00015) * buy_value
     gst = 0.18 * (brok + exch + sebi)
-    return round(brok + stt + exch + sebi + stamp + gst, 2)
+    dp = DP_CHARGE if (not intraday and sell_value > 0) else 0.0      # CDSL DP charge on a delivery sell
+    return round(brok + stt + exch + sebi + stamp + gst + dp, 2)
 
 
-def journal(state, days=None):
-    """Round trips from the fills (oldest lot first), each tied to the entry record india-risk passed (stop,
-    plan entry, setup) for its R multiple and slippage."""
+def sessions_between(d0, d1):
+    """Trading sessions held, entry day to exit day (0 = same day), counting weekdays."""
+    try:
+        a, b = datetime.date.fromisoformat(d0), datetime.date.fromisoformat(d1)
+    except (TypeError, ValueError):
+        return None
+    n, cur = 0, a
+    while cur < b:
+        cur += datetime.timedelta(days=1)
+        if cur.weekday() < 5:
+            n += 1
+    return n
+
+
+def journal(state, days=None, daily=None):
+    """Round trips from the fills (oldest lot first, across days: a swing bought Monday and sold Thursday is
+    one trade), each tied to the entry record india-risk passed (stop, plan entry, setup, horizon, catalyst)
+    for its R multiple and slippage. days: keep trades whose EXIT falls on one of these days. daily: {SYMBOL:
+    [{"d", "h", "l"}]} daily bars, for the worst (MAE) and best (MFE) excursion in R while it was held."""
     recs = (state or {}).get("orders", [])
     entries = {}
     for r in recs:
@@ -1233,8 +1491,6 @@ def journal(state, days=None):
         if r.get("status") != "filled":
             continue
         day = rec_day(r)
-        if days and day not in days:
-            continue
         sym, side = str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()
         q, px = _f(r.get("qty")) or 0.0, _f(r.get("price"))
         if px is None or q <= 0:
@@ -1249,7 +1505,14 @@ def journal(state, days=None):
             take = min(left, lot["qty"])
             e = lot["entry"]
             gross = take * (px - lot["px"])
-            ch = _charges(take * lot["px"], take * px, e.get("product") or "MIS", e.get("exchange") or "NSE")
+            prod = e.get("product") or ("CNC" if lot["day"] != day else "MIS")
+            ch = _charges(take * lot["px"], take * px, prod, e.get("exchange") or "NSE")
+            if days and day not in days:
+                lot["qty"] -= take
+                left -= take
+                if lot["qty"] <= 1e-9:
+                    book.pop(0)
+                continue
             stop = _f(e.get("stop"))
             risk = (lot["px"] - stop) if stop and lot["px"] > stop else None
             pe = _f(e.get("plan_entry"))
@@ -1258,7 +1521,15 @@ def journal(state, days=None):
                            "charges": ch, "net": round(gross - ch, 2),
                            "r": round((gross - ch) / (risk * take), 2) if risk else None,
                            "entry_slip_r": round((lot["px"] - pe) / risk, 3) if risk and pe else None,
-                           "paper": bool(r.get("paper_fill"))})
+                           "paper": bool(r.get("paper_fill")), "exit_day": day,
+                           "held_sessions": sessions_between(lot["day"], day),
+                           "horizon": e.get("horizon") or ("swing" if lot["day"] != day else "intraday"),
+                           "catalyst": e.get("catalyst") or "chart only", "product": prod})
+            t = trades[-1]
+            bars = [b for b in (daily or {}).get(sym, []) if lot["day"] <= str(b["d"]) <= day]
+            if bars and risk:
+                t["mae_r"] = round((min(b["l"] for b in bars) - lot["px"]) / risk, 2)
+                t["mfe_r"] = round((max(b["h"] for b in bars) - lot["px"]) / risk, 2)
             lot["qty"] -= take
             left -= take
             if lot["qty"] <= 1e-9:
@@ -1291,12 +1562,17 @@ def cmd_journal(a):
     if a.days:
         start = to_ist(now).date() - datetime.timedelta(days=a.days - 1)
         days = {(start + datetime.timedelta(days=i)).isoformat() for i in range(a.days)}
-    trades = journal(state, days)
+    daily = load_daily_bundle(a.daily) if getattr(a, "daily", None) else None
+    trades = journal(state, days, daily)
+    if getattr(a, "horizon", None):
+        trades = [t for t in trades if t["horizon"] == a.horizon]
+    groups = {}
+    for t in trades:
+        groups.setdefault("setup:" + t["setup"], []).append(t)
+        groups.setdefault("symbol:" + t["symbol"], []).append(t)
+        groups.setdefault("horizon:" + t["horizon"], []).append(t)
+        groups.setdefault("catalyst:" + t["catalyst"], []).append(t)
     if a.json:
-        groups = {}
-        for t in trades:
-            groups.setdefault("setup:" + t["setup"], []).append(t)
-            groups.setdefault("symbol:" + t["symbol"], []).append(t)
         print(json.dumps({"trades": trades, "total": summarize(trades),
                           "groups": {k: summarize(v) for k, v in sorted(groups.items())}}, indent=2))
         return 0 if trades else 1
@@ -1305,9 +1581,12 @@ def cmd_journal(a):
               % ("" if a.all or a.days else " today"))
         return 1
     for t in trades:
-        print("%s  %-10s %4s  buy %s  sell %s  net %s  %s%s%s" % (
+        print("%s  %-10s %4s  buy %s  sell %s  net %s  %s%s%s%s%s" % (
             t["day"], t["symbol"], _n(t["qty"]), _p(t["buy"]), _p(t["sell"]), _money(t["net"]),
             ("%+.2fR" % t["r"]) if t["r"] is not None else "R n/a",
+            ("  held %d session%s to %s" % (t["held_sessions"], "" if t["held_sessions"] == 1 else "s", t["exit_day"]))
+            if t.get("held_sessions") else "",
+            ("  MAE %+.2fR MFE %+.2fR" % (t["mae_r"], t["mfe_r"])) if t.get("mae_r") is not None else "",
             ("  (%s)" % t["exit"]) if t.get("exit") else "", "  paper" if t["paper"] else ""))
     s_ = summarize(trades)
     lo, hi = s_["win_rate_90"]
@@ -1319,9 +1598,47 @@ def cmd_journal(a):
               _money(s_["max_drawdown"])))
     if s_["avg_entry_slip_r"] is not None:
         print("Entry slippage against the plan: %+.3fR on average." % s_["avg_entry_slip_r"])
+    for prefix, title in (("horizon:", "By horizon"), ("catalyst:", "By catalyst"), ("setup:", "By setup")):
+        keys = [k for k in sorted(groups) if k.startswith(prefix)]
+        if len(keys) < 2:
+            continue
+        print("%s:" % title)
+        for k in keys:
+            g = summarize(groups[k])
+            lo, hi = g["win_rate_90"]
+            print("  %-22s %3d trade%s, won %.0f %% (90 %%: %.0f-%.0f %%), %s, expectancy %s" % (
+                k[len(prefix):], g["trades"], " " if g["trades"] == 1 else "s", 100 * g["win_rate"], 100 * lo,
+                100 * hi, ("avg %+.2fR" % g["avg_r"]) if g["avg_r"] is not None else "R n/a",
+                _money(g["expectancy_inr"])))
     if s_["trades"] < 30:
         print("Under 30 trades: the interval is wide, so this says little yet about whether the setup works.")
     return 0
+
+
+def load_daily_bundle(path):
+    """A Yahoo daily chart JSON, or a bundle {yahoo_symbol: chart} -> {SYMBOL: [{"d", "h", "l", "c"}]}."""
+    if path.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    else:
+        doc = read_json(path, "daily bars")
+    charts = {doc["chart"]["result"][0]["meta"]["symbol"]: doc} if isinstance(doc, dict) and "chart" in doc else doc
+    out = {}
+    for ysym, ch in (charts or {}).items():
+        try:
+            r = ch["chart"]["result"][0]
+        except (KeyError, TypeError, IndexError):
+            continue
+        q = (r.get("indicators") or {}).get("quote", [{}])[0]
+        rows = []
+        for i, t in enumerate(r.get("timestamp") or []):
+            c, h, lo = (q.get(k, [None])[i] if i < len(q.get(k) or []) else None for k in ("close", "high", "low"))
+            if c is None:
+                continue
+            d = to_ist(datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=t)).date().isoformat()
+            rows.append({"d": d, "h": h if h is not None else c, "l": lo if lo is not None else c, "c": c})
+        out[str(ysym).upper().replace(".NS", "").replace(".BO", "")] = rows
+    return out
 
 
 # ---------------------------------------------------------------- paper-run: fills from real bars
@@ -1494,8 +1811,24 @@ def main(argv=None):
     clock(p)
     p.add_argument("--positions", required=True, metavar="FILE", help="a saved Kite get_positions answer")
     p.add_argument("--kite-orders", metavar="FILE", help="a saved Kite get_orders answer")
+    p.add_argument("--holdings", metavar="FILE", help="a saved Kite get_holdings answer (CNC shares from earlier days)")
+    p.add_argument("--gtts", metavar="FILE", help="a saved Kite get_gtts answer: every CNC holding needs an active GTT stop")
+    p.add_argument("--kite-ltp", metavar="FILE", help="a saved get_ltp answer: spots a triggered GTT whose LIMIT sell sits above the market")
     p.add_argument("--portfolio", default="trader-in/portfolio.json")
     p.add_argument("--out", default="trader-in/state/reconcile.json")
+    p = sub.add_parser("trail", help="swing: move a CNC position's GTT stop up (breakeven, maN, chandelier:K, a price)")
+    clock(p)
+    p.add_argument("--symbol", required=True)
+    p.add_argument("--to", help="breakeven, ma10, ma20, ma50 or chandelier:3 (needs --daily); default the plan's trail")
+    p.add_argument("--new-stop", help="the new stop price")
+    p.add_argument("--daily", metavar="FILE", help="a saved Yahoo daily chart (or a bundle) for maN / chandelier")
+    p.add_argument("--gtts", metavar="FILE", help="a saved Kite get_gtts answer: the GTT to modify")
+    p.add_argument("--price", help="the last price (else the GTT's last_price)")
+    p.add_argument("--reply", help="the user's reply, word for word")
+    p.add_argument("--applied", action="store_true", help="live: Kite accepted the modify; record the new stop")
+    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--state", default="trader-in/state/broker.json")
+    p.add_argument("--config", default="trader-in/config.json")
     p = sub.add_parser("panic", help="kill switch: cancel every working SELL leg and close every MIS position")
     clock(p)
     p.add_argument("--positions", required=True, metavar="FILE", help="a saved Kite get_positions answer")
@@ -1507,7 +1840,9 @@ def main(argv=None):
     clock(p)
     p.add_argument("--state", default="trader-in/state/broker.json")
     p.add_argument("--all", action="store_true", help="every day in the log, not just today")
-    p.add_argument("--days", type=int, help="the last N calendar days")
+    p.add_argument("--days", type=int, help="the last N calendar days (by the exit day)")
+    p.add_argument("--horizon", choices=["intraday", "swing"], help="only intraday or only swing trades")
+    p.add_argument("--daily", metavar="FILE", help="saved Yahoo daily bars (or a bundle): MAE / MFE while held")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("paper-run", help="paper: fill the stop, target or flat-by exit from saved bars")
     common(p)
@@ -1539,7 +1874,7 @@ def main(argv=None):
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
                 "exits": cmd_exits, "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log,
-                "reconcile": cmd_reconcile, "panic": cmd_panic, "journal": cmd_journal,
+                "reconcile": cmd_reconcile, "panic": cmd_panic, "journal": cmd_journal, "trail": cmd_trail,
                 "paper-run": cmd_paper_run}[a.cmd](a)
     except TicketError as e:
         print("ticket.py: %s" % e, file=sys.stderr)

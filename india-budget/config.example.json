@@ -35,5 +35,25 @@
   "require_evidence": false,
   "min_evidence_r": 0.0,
   "negative_evidence_risk_pct": 50,
-  "allow_unverified_calendar": false
+  "allow_unverified_calendar": false,
+  "dp_charge_inr": 15.93,
+  "max_weekly_loss_inr": null,
+  "max_drawdown_pct": null,
+  "swing": {
+    "max_hold_sessions": 10,
+    "valid_for_sessions": 2,
+    "stop_basis": "intraday",
+    "time_stop": "7s@1R",
+    "trail": "close-below:ma20",
+    "max_position_pct": 25,
+    "max_positions": 5,
+    "max_portfolio_heat_pct": 5.0,
+    "max_sector_risk_pct": 2.5,
+    "gap_loss_x": 2.0,
+    "max_gap_loss_r": null,
+    "event_hold_risk_pct": 50,
+    "require_stop_on_holdings": true,
+    "no_entries_after": "15:25",
+    "gtt_stop_limit_pct": null
+  }
 }

@@ -1471,6 +1471,9 @@ def cmd_universe(a):
             fo = None
     kept, counts = build_universe(texts[EQUITY_FILE], texts.get(BANDS_FILE),
                                   texts.get(INDEX_FILES[a.index]) if a.index else None, a.include_t2t, fo)
+    industry = parse_index_industry(texts[INDEX_FILES[a.index]]) if a.index else {}
+    if industry and not a.no_write and a.sectors:
+        write_json(a.sectors, sectors_doc(industry, to_ist(parse_now(None)).date()))
     if not a.no_write:
         d = os.path.dirname(a.out)
         if d:
@@ -1516,6 +1519,9 @@ def cmd_universe(a):
             print("No F&O list (fo_mktlots.csv): CAS status unknown, so the stricter CAS rules apply to every stock.")
         if not a.no_write:
             print("Wrote %s (one SYMBOL|Name|Series|Band|CAS a line)." % a.out)
+        if industry and not a.no_write and a.sectors:
+            print("Wrote %s: %d symbols in %d industries (for sector limits and the sector ranking)."
+                  % (a.sectors, len(industry), len(set(industry.values()))))
     return 0 if kept else 1
 
 
@@ -1583,6 +1589,374 @@ def cmd_daily(a):
     if not a.no_write:
         print("Wrote %s (mode daily, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
     print(NOTE + " Next: pick one chart, then /india-news SYMBOL.")
+    return 0 if hits else 1
+
+
+# ---------------------------------------------------------------- swing: a year of daily bars
+
+SWING_SETUPS = [("breakout_52w", "52-week breakout on volume"), ("pullback_ma", "pullback to a rising average"),
+                ("tight_base", "tight base near the high"), ("higher_low", "higher low in an uptrend"),
+                ("oversold_bounce_trend", "oversold bounce above the 200-day")]
+LABEL.update(dict(SWING_SETUPS))
+SWING_LEVEL = {"breakout_52w": "high52", "tight_base": "base_high", "pullback_ma": "ma20", "higher_low": "high5"}
+SECTOR_INDICES = {"^NSEBANK": "Bank", "^CNXIT": "IT", "^CNXAUTO": "Auto", "^CNXPHARMA": "Pharma",
+                  "^CNXFMCG": "FMCG", "^CNXMETAL": "Metal", "^CNXENERGY": "Energy", "^CNXREALTY": "Realty",
+                  "^CNXMEDIA": "Media", "^CNXPSUBANK": "PSU Bank", "NIFTY_FIN_SERVICE.NS": "Financial Services"}
+INDUSTRY_INDEX = {"information technology": "^CNXIT", "automobile and auto components": "^CNXAUTO",
+                  "healthcare": "^CNXPHARMA", "fast moving consumer goods": "^CNXFMCG",
+                  "metals & mining": "^CNXMETAL", "oil gas & consumable fuels": "^CNXENERGY", "power": "^CNXENERGY",
+                  "realty": "^CNXREALTY", "media entertainment & publication": "^CNXMEDIA",
+                  "financial services": "^NSEBANK"}
+MAX_SWING_CONFIRM = 150   # v8 charts (OHLCV) fetched for the spark candidates, most traded first
+
+
+def parse_index_industry(text):
+    """ind_nifty500list.csv -> {SYMBOL: Industry} (NSE's own sector for each member)."""
+    hdr, rows = _csv_rows(text)
+    if "Symbol" not in hdr or "Industry" not in hdr:
+        return {}
+    return {r["Symbol"].upper(): r["Industry"] for r in rows if r.get("Symbol") and r.get("Industry")}
+
+
+def sectors_doc(industry, today):
+    """-> trader-in/sectors.json: each symbol's industry and the NSE sectoral index that tracks it (for
+    india-budget / india-risk sector limits, india-news read-across and the scanner's sector ranking)."""
+    return {"source": "NSE index constituent list (Industry column)", "date": str(today),
+            "symbols": {s: {"industry": ind, "index": INDUSTRY_INDEX.get(ind.strip().lower())}
+                        for s, ind in sorted(industry.items())}}
+
+
+def daily_bars_full(series, now_utc):
+    """Complete daily OHLCV bars [{"d", "o", "h", "l", "c", "v"}] (today's bar only after the close). A spark
+    series has closes only: the other fields are then None."""
+    now = to_ist(now_utc)
+    today = now.date()
+    s = session(today)
+    today_done = s is None or now.time() >= s[1]
+    out = {}
+    cols = {k: series.get(k) or [None] * len(series["t"]) for k in ("o", "h", "l", "v")}
+    for i, (ts, c) in enumerate(zip(series["t"], series["c"])):
+        if c is None:
+            continue
+        d = ts_to_ist(ts).date()
+        if d > today or (d == today and not today_done):
+            continue
+        g = lambda k: cols[k][i] if i < len(cols[k]) else None
+        out[d] = {"d": d, "o": g("o"), "h": g("h"), "l": g("l"), "c": float(c), "v": g("v")}
+    return [out[d] for d in sorted(out)]
+
+
+def _sma(xs, n):
+    return sum(xs[-n:]) / float(n) if len(xs) >= n else None
+
+
+def _atr(bars, n=14):
+    if len(bars) < n + 1 or any(b["h"] is None or b["l"] is None for b in bars[-n - 1:]):
+        return None
+    trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars[-n - 1:], bars[-n:])]
+    return sum(trs) / float(n)
+
+
+def _pivot_lows(lows, side=3):
+    return [i for i in range(side, len(lows) - side)
+            if lows[i] is not None and all(lows[i] <= lows[j] for j in range(i - side, i + side + 1) if lows[j] is not None)]
+
+
+def find_swing_setups(bars):
+    """A year of daily bars (oldest first, >= 200) -> (setup keys, numbers). Close-only bars (spark) get the
+    close-based rules; volume and ATR need OHLCV (v8 chart)."""
+    c = [b["c"] for b in bars]
+    hi = [b["h"] if b["h"] is not None else b["c"] for b in bars]
+    lo = [b["l"] if b["l"] is not None else b["c"] for b in bars]
+    vol = [b["v"] for b in bars]
+    last = c[-1]
+    look = min(252, len(c) - 1)
+    high52 = max(hi[-look - 1:-1])
+    ma20, ma50, ma200 = _sma(c, 20), _sma(c, 50), _sma(c, 200)
+    ma20_5, ma50_10 = _sma(c[:-5], 20), _sma(c[:-10], 50)
+    atr = _atr(bars)
+    v20 = [v for v in vol[-21:-1] if v]
+    vol_x = (vol[-1] / (sum(v20) / len(v20))) if v20 and vol[-1] else None
+    uptrend = bool(ma50 and ma200 and last > ma50 > ma200 and ma50_10 and ma50 > ma50_10)
+    tags = []
+    if last > high52 and c[-2] <= high52:
+        if vol_x is None or vol_x >= 1.5:
+            tags.append("breakout_52w")
+    if uptrend and ma20 and ma20_5 and ma20 > ma20_5 and ma20 > ma50 and \
+            (lo[-1] <= ma20 * 1.01) and last >= ma20 * 0.99:
+        tags.append("pullback_ma")
+    base = (max(hi[-10:]) - min(lo[-10:])) / last
+    if uptrend and base < 0.06 and last >= 0.95 * high52 and "breakout_52w" not in tags:
+        tags.append("tight_base")
+    piv = _pivot_lows(lo[-60:])
+    if uptrend and len(piv) >= 2:
+        p1, p2 = lo[-60:][piv[-2]], lo[-60:][piv[-1]]
+        if p2 > p1 and last > max(hi[-5:-1]) and last > p2:
+            tags.append("higher_low")
+    r, r_prev = rsi(c), rsi(c[:-1])
+    if r_prev is not None and r_prev < 30 and last > c[-2] and ma200 and last > ma200:
+        tags.append("oversold_bounce_trend")
+    nums = {"high52": high52, "ma20": ma20, "ma50": ma50, "ma200": ma200, "atr": atr, "vol_x": vol_x,
+            "rsi": r, "base_high": max(hi[-10:]), "base_low": min(lo[-10:]), "high5": max(hi[-5:]),
+            "low5": min(lo[-5:]), "uptrend": uptrend, "pct_from_high": 100 * (last / high52 - 1),
+            "ret_63": 100 * (last / c[-64] - 1) if len(c) > 63 else None,
+            "ret_126": 100 * (last / c[-127] - 1) if len(c) > 126 else None,
+            "higher_low": lo[-60:][piv[-1]] if piv else None}
+    return tags, nums
+
+
+def swing_stop_level(tag, nums):
+    atr = nums.get("atr") or 0
+    if tag == "pullback_ma":
+        return min(nums["low5"], nums["ma20"] or nums["low5"]) - 0.75 * atr
+    if tag == "tight_base":
+        return nums["base_low"] - 0.1 * atr
+    if tag == "higher_low" and nums.get("higher_low"):
+        return nums["higher_low"] - 0.1 * atr
+    if tag == "breakout_52w":
+        return nums["base_low"] if nums["base_low"] < nums["high52"] else nums["high52"] - 2 * atr
+    return None
+
+
+def percentile_ranks(values):
+    """{key: value} -> {key: percentile 0-100} (ties share a rank)."""
+    items = sorted((v, k) for k, v in values.items() if v is not None)
+    n = len(items)
+    return {k: round(100.0 * i / (n - 1), 0) if n > 1 else 100.0 for i, (v, k) in enumerate(items)}
+
+
+def index_return(series, now_utc, n):
+    bars = daily_bars_full(series, now_utc)
+    return 100 * (bars[-1]["c"] / bars[-1 - n]["c"] - 1) if len(bars) > n else None
+
+
+def market_header(data, now_utc, scanned):
+    """Regime (NIFTY vs its 50 / 200-day), breadth (share of the scanned names over their 50-day, at a 52-week
+    high) and the sectoral indices ranked by their 1-month return."""
+    out = {}
+    nifty = data.get("^NSEI")
+    if nifty:
+        b = daily_bars_full(nifty, now_utc)
+        c = [x["c"] for x in b]
+        m50, m200 = _sma(c, 50), _sma(c, 200)
+        out["nifty"] = {"close": round(c[-1], 2), "ma50": round(m50, 2) if m50 else None,
+                        "ma200": round(m200, 2) if m200 else None,
+                        "regime": ("uptrend" if m50 and m200 and c[-1] > m50 > m200 else
+                                   "downtrend" if m50 and m200 and c[-1] < m50 < m200 else "mixed"),
+                        "ret_21": round(100 * (c[-1] / c[-22] - 1), 2) if len(c) > 21 else None}
+    if scanned:
+        out["breadth"] = {"over_ma50_pct": round(100.0 * sum(1 for n in scanned.values() if n["ma50"] and n["last"] > n["ma50"])
+                                                  / len(scanned), 1),
+                          "at_52w_high_pct": round(100.0 * sum(1 for n in scanned.values() if n["pct_from_high"] >= 0)
+                                                   / len(scanned), 1), "names": len(scanned)}
+    secs = []
+    for k, name in SECTOR_INDICES.items():
+        s = data.get(k) or data.get(norm(k) if not k.startswith("^") else k)
+        if s:
+            r21, r63 = index_return(s, now_utc, 21), index_return(s, now_utc, 63)
+            if r21 is not None:
+                secs.append({"index": k, "sector": name, "ret_21": round(r21, 2),
+                             "ret_63": round(r63, 2) if r63 is not None else None})
+    secs.sort(key=lambda x: -x["ret_21"])
+    for i, x in enumerate(secs, 1):
+        x["rank"] = i
+    if secs:
+        out["sectors"] = secs
+    return out
+
+
+def read_overlay(paths, today):
+    """Catalysts and red flags per symbol: india-news (state/news.json "catalysts"), india-insiders
+    (insider-signals.json), events.json (results, ex-dates, ASM / GSM) -> {SYMBOL: [words]}."""
+    out = {}
+
+    def add(sym, word):
+        out.setdefault(str(sym).upper(), []).append(word)
+
+    def read(p):
+        try:
+            with open(p, encoding="utf-8") as fh:
+                return json.load(fh)
+        except (OSError, ValueError, TypeError):
+            return None
+    news = read(paths.get("news")) or {}
+    for c in news.get("catalysts", []) if isinstance(news, dict) else []:
+        if isinstance(c, dict) and c.get("symbol"):
+            add(c["symbol"], "news %s: %s%s" % (c.get("date", "?"), c.get("tag", "catalyst"),
+                                                 (" (" + c["grade"] + ")") if c.get("grade") else ""))
+    ins = read(paths.get("insiders")) or {}
+    for s in ins.get("signals", []) if isinstance(ins, dict) else []:
+        if isinstance(s, dict) and s.get("symbol"):
+            add(s["symbol"], "insider %s: %s" % (s.get("date", "?"), s.get("kind", "signal")))
+    ev = read(paths.get("events")) or {}
+    for e in (ev.get("events", []) if isinstance(ev, dict) else ev or []):
+        if not isinstance(e, dict) or not e.get("symbol") or e.get("symbol") == "*":
+            continue
+        t = str(e.get("type", "")).lower()
+        if t in ("asm", "gsm", "fo_ban", "surveillance", "suspended"):
+            add(e["symbol"], "RED FLAG %s" % t.upper())
+        elif str(e.get("date", "")) >= str(today):
+            add(e["symbol"], "%s %s" % (t.replace("_", " ") or "event", e["date"]))
+    return out
+
+
+def scan_swing(data, symbols, now_utc, min_price, min_turnover=0, meta=None, include_t2t=False, sectors=None,
+               overlay=None, rank="turnover"):
+    """Pure. Swing setups on a year of daily bars. -> (hits, counts, header)."""
+    hits, scanned = [], {}
+    counts = {"requested": len(symbols), "fetched": 0, "t2t": 0, "illiquid": 0, "short": 0, "scanned": 0}
+    sectors = sectors or {}
+    for k in symbols:
+        s = data.get(k)
+        if not s or k.startswith("^"):
+            continue
+        counts["fetched"] += 1
+        series, band = _info(meta, k)
+        if series in T2T and not include_t2t:
+            counts["t2t"] += 1
+            continue
+        bars = daily_bars_full(s, now_utc)
+        if len(bars) < 200:
+            counts["short"] += 1
+            continue
+        last = bars[-1]
+        v = last["v"] or (s.get("meta") or {}).get("regularMarketVolume")
+        if last["c"] < min_price or (min_turnover > 0 and (not v or last["c"] * v < min_turnover)):
+            counts["illiquid"] += 1
+            continue
+        counts["scanned"] += 1
+        tags, nums = find_swing_setups(bars)
+        nums["last"] = last["c"]
+        scanned[k] = nums
+        if not tags:
+            continue
+        sym, exch = split_key(k)
+        lead = tags[0]
+        h = {"symbol": sym, "exchange": exch, "setups": tags, "setup": lead, "horizon": "swing",
+             "price": round(last["c"], 2), "close_date": last["d"].isoformat(), "rsi": round(nums["rsi"] or 0, 1),
+             "volume": int(v) if v else None, "series": series, "intraday": series not in T2T,
+             "atr": round(nums["atr"], 2) if nums["atr"] else None,
+             "vol_x": round(nums["vol_x"], 2) if nums["vol_x"] else None,
+             "pct_from_52w_high": round(nums["pct_from_high"], 2), "high52": round(nums["high52"], 2),
+             "ret_63": round(nums["ret_63"], 2) if nums["ret_63"] is not None else None}
+        if lead in SWING_LEVEL and nums.get(SWING_LEVEL[lead]):
+            lv = nums[SWING_LEVEL[lead]]
+            h["level"] = float(round_to_tick(lv, "down" if lead == "pullback_ma" else "up"))
+        st = swing_stop_level(lead, nums)
+        if st and st < last["c"]:
+            h["stop_level"] = float(round_to_tick(st, "down"))
+        sec = (sectors.get(sym) or {})
+        if sec:
+            h["industry"], h["sector_index"] = sec.get("industry"), sec.get("index")
+        if overlay and overlay.get(sym):
+            h["catalysts"] = overlay[sym]
+            if any(w.startswith("RED FLAG") for w in overlay[sym]):
+                h["red_flag"] = True
+        h.update(band_fields(last["c"], bars[-2]["c"], band))
+        hits.append(h)
+    rs = percentile_ranks({k: n.get("ret_126") if n.get("ret_126") is not None else n.get("ret_63")
+                           for k, n in scanned.items()})
+    for h in hits:
+        h["rs_pct"] = rs.get(key(h["symbol"], h["exchange"]))
+    header = market_header(data, now_utc, scanned)
+    ranks = {x["index"]: x["rank"] for x in header.get("sectors", [])}
+    for h in hits:
+        if h.get("sector_index") in ranks:
+            h["sector_rank"] = ranks[h["sector_index"]]
+    if rank == "rs":
+        hits.sort(key=lambda h: (-(h.get("rs_pct") or 0), h["symbol"]))
+    else:
+        hits.sort(key=lambda h: (-(h["price"] * (h["volume"] or 0)), h["symbol"]))
+    counts["hits"] = len(hits)
+    return hits, counts, header
+
+
+def fetch_swing(symbols, a):
+    """Stage 1: spark closes for a year (fast, closes only). Stage 2: v8 charts (OHLCV) for the most traded
+    candidates, plus NIFTY and the sectoral indices. Cached for the day in trader-in/state/daily-cache.json.gz."""
+    data, failed = fetch_spark(symbols, "1y", "1d", a.pause, a)
+    ranked = sorted((k for k in data if data[k]["c"]), key=lambda k: -((data[k].get("meta") or {}).get(
+        "regularMarketPrice") or 0) * ((data[k].get("meta") or {}).get("regularMarketVolume") or 0))
+    want = ranked[:a.max_confirm] if a.max_confirm else ranked
+    for n, k in enumerate(want + ["^NSEI"] + list(SECTOR_INDICES)):
+        if n:
+            SLEEP(a.pause)
+        path = ("/v8/finance/chart/%s?range=1y&interval=1d" % urllib.parse.quote(k, safe=".")) \
+            if k.startswith("^") or k.endswith(".NS") else chart_path(k, "1y", "1d")
+        try:
+            data[k] = parse_chart(yahoo_get(path), k)
+        except ScanError as e:
+            if k.startswith("^") or k.endswith(".NS"):
+                continue
+            failed[k] = str(e)
+    return data, failed
+
+
+def cmd_swing(a):
+    now = parse_now(a.now)
+    load_holiday_cache(a.holidays)
+    offline_syms = None
+    if a.offline:
+        data, failed = load_offline(a.offline)
+        offline_syms = sorted(k for k in set(data) | set(failed) if not k.startswith("^"))
+    symbols = read_symbols(a, offline_syms)
+    meta, note = load_meta(a, symbols, read_config(a.config), to_ist(now).date())
+    if not a.offline:
+        progress(a, "Fetching a year of daily bars for %s symbols..." % _count(len(symbols)))
+        data, failed = fetch_swing(symbols, a)
+    sectors = {}
+    if a.sectors and os.path.exists(a.sectors):
+        try:
+            with open(a.sectors, encoding="utf-8") as fh:
+                sectors = (json.load(fh) or {}).get("symbols") or {}
+        except ValueError:
+            sectors = {}
+    today = to_ist(now).date()
+    overlay = read_overlay({"news": a.news_state, "insiders": a.insiders, "events": a.events}, today)
+    hits, counts, header = scan_swing(data, symbols, now, a.min_price, a.min_turnover, meta, a.include_t2t,
+                                      sectors, overlay, a.rank)
+    doc = {"created_by": "india-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "swing",
+           "horizon": "swing", "universe": len(symbols), "scanned": counts["scanned"], "source": "yahoo",
+           "currency": "INR", "market": header, "note": NOTE, "hits": hits}
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, counts=counts), indent=2, ensure_ascii=False, default=str))
+        return 0 if hits else 1
+    nf = header.get("nifty")
+    if nf:
+        print("Market: NIFTY %s, %s (50-day %s, 200-day %s), %+.1f %% in a month." % (
+            inr(nf["close"]), nf["regime"].upper(), inr(nf["ma50"] or 0), inr(nf["ma200"] or 0), nf["ret_21"] or 0))
+    br = header.get("breadth")
+    if br:
+        print("Breadth: %.0f %% of %d names over their 50-day, %.1f %% at a 52-week high." % (
+            br["over_ma50_pct"], br["names"], br["at_52w_high_pct"]))
+    if header.get("sectors"):
+        print("Sectors by 1-month return: " + ", ".join("%d %s %+.1f%%" % (x["rank"], x["sector"], x["ret_21"])
+                                                       for x in header["sectors"]))
+    if nf and nf["regime"] == "downtrend":
+        print("NIFTY is in a downtrend: breakouts fail more often; size down or wait (india-timemachine swing "
+              "splits the history by regime).")
+    print("Swing scan: %s scanned, %d hit%s%s." % (_count(counts["scanned"]), len(hits), "" if len(hits) == 1 else "s",
+                                                   " (ranked by relative strength)" if a.rank == "rs" else ""))
+    for h in hits[:a.show]:
+        extra = []
+        if h.get("rs_pct") is not None:
+            extra.append("RS %d" % h["rs_pct"])
+        if h.get("vol_x"):
+            extra.append("vol %.1fx" % h["vol_x"])
+        if h.get("level"):
+            extra.append("level %s" % _p(h["level"]))
+        if h.get("stop_level"):
+            extra.append("stop %s" % _p(h["stop_level"]))
+        if h.get("sector_rank"):
+            extra.append("sector #%d" % h["sector_rank"])
+        print("  %-11s %12s  %s  [%s]%s" % (h["symbol"], inr(h["price"]), ", ".join(LABEL[t] for t in h["setups"]),
+                                            ", ".join(extra), ("  " + "; ".join(h["catalysts"])) if h.get("catalysts") else ""))
+    if not a.no_write:
+        print("Wrote %s (mode swing). Next: india-entry daily SYMBOL --level L, then india-exit --horizon swing."
+              % a.out)
+    print(NOTE)
     return 0 if hits else 1
 
 
@@ -1721,6 +2095,8 @@ def main(argv=None):
     p.add_argument("--offline", metavar="DIR", help="a folder with EQUITY_L.csv (sec_list.csv, index CSVs)")
     p.add_argument("--no-write", action="store_true")
     p.add_argument("--pause", type=float, default=NSE_PAUSE)
+    p.add_argument("--sectors", default="trader-in/sectors.json",
+                   help="with --index: write each member's NSE industry here (empty to skip)")
     p.add_argument("--json", action="store_true")
 
     def common(p, min_price, min_volume):
@@ -1753,6 +2129,17 @@ def main(argv=None):
     common(p, 20.0, 0)
     p.add_argument("--min-turnover", type=float, default=5e7,
                    help="rupees traded last session, price x volume (50000000 = 5 crore)")
+    p = sub.add_parser("swing", help="swing setups on a year of daily bars: 52-week breakout, pullback, base, higher low")
+    common(p, 50.0, 0)
+    p.add_argument("--min-turnover", type=float, default=1e8, help="rupees traded last session (10 crore)")
+    p.add_argument("--max-confirm", type=int, default=MAX_SWING_CONFIRM,
+                   help="v8 charts (OHLCV: volume, ATR) for the most traded names (%d; 0 = all)" % MAX_SWING_CONFIRM)
+    p.add_argument("--rank", choices=["turnover", "rs"], default="turnover",
+                   help="order hits by rupees traded (default) or by relative strength (6-month return percentile)")
+    p.add_argument("--sectors", default="trader-in/sectors.json", help="from scan.py universe --index nifty500")
+    p.add_argument("--news-state", default="trader-in/state/news.json", help="india-news catalysts")
+    p.add_argument("--insiders", default="trader-in/insider-signals.json", help="india-insiders sweep")
+    p.add_argument("--events", default="trader-in/events.json", help="results, ex-dates, ASM / GSM")
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 20.0, 0)
     p.add_argument("--or-minutes", type=int, default=15)
@@ -1769,7 +2156,7 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
-        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb}[a.cmd](a)
+        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "swing": cmd_swing}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

@@ -8,10 +8,10 @@ description: >-
   through), sets a max entry so you do not chase, and flags STALE when the price has run past it.
   Reads broker candles when a broker MCP such as Kite is connected, else free Yahoo bars. Knows the
   15:15 close of F&O (closing auction) stocks and NSE holidays, and writes trader-in/entry.json for
-  /india-exit. Long side only; never places an order. Use when the user says "tell me when to get
+  /india-exit. Long side only; never places an order. Swing: confirms on the daily close. Use when the user says "tell me when to get
   in", "watch RELIANCE", "has it broken out", "did it break the opening range", "entry signal",
   "time my entry", "check my watchlist", or after /india-scanner, before /india-exit.
-argument-hint: "[SYMBOL] [--setup orb|level] [--interval 5m|1m]"
+argument-hint: "[daily] [SYMBOL] [--setup orb|level|breakout|pullback] [--interval 5m|1m]"
 ---
 
 # india-entry
@@ -239,6 +239,33 @@ continuous trading ends 15:15, Zerodha squares off at 15:12.
 - Never call an entry early because a bar looks like it will close above.
 - Series BE (trade-to-trade) stocks cannot be traded intraday: `/india-exit`
   flags them.
+
+## Swing: confirm on the daily close
+
+`entry.py daily SYMBOL` times a swing entry on DAILY bars. It takes a year or two of Yahoo daily
+bars, or a saved chart or bundle with `--daily`.
+
+- **`--setup breakout --level L`** triggers on the first daily CLOSE above the level. A stock that
+  has been above the level for days is STALE, not a fresh breakout. The fill is the next session's
+  open (`fill_at: "next_open"`).
+  - **`--gap-guard K`** skips that open if it gaps more than K daily ATRs over the confirming close.
+  - **`--near-close`** lets the day's price confirm from 15:00 IST, so you can buy in the last
+    30 minutes (`fill_at: "close"`, quality PROVISIONAL).
+- **`--setup pullback --to ma20`** (or `ma50`, or `--level P`) is a planned LIMIT buy at the average,
+  in an uptrend only. The 20-day average must be rising and the close above the 50-day; if not, the
+  result is NO TREND. `stop_level` is the lower of the 5-day low and the 20-day average, less
+  0.75 ATR. It triggers when a day's low reaches the limit.
+- **`--valid-for N`** (default 3) keeps the setup alive for N sessions from the day it was first
+  seen. That date is kept in `trader-in/state/entry-swing.json`. After N sessions the setup is
+  EXPIRED.
+
+`--write` saves `trader-in/entry.json` with `horizon: "swing"`, `interval: "1d"`, `valid_until`,
+`stop_level` and `fill_at`. india-exit then plans a swing without `--horizon`.
+
+```
+python3 entry.py daily RELIANCE --level 1300 --gap-guard 0.5 --write
+python3 entry.py daily ICICIBANK --setup pullback --to ma20 --valid-for 3 --write
+```
 
 ## What it never does
 
